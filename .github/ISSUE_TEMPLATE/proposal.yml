@@ -1,0 +1,21 @@
+name: Contract change
+description: Propose a change to the control-plane contract — a new invariant, anti-pattern, failure mode or SDK section.
+labels: [contract]
+body:
+  - type: textarea
+    id: failure
+    attributes:
+      label: The failure it prevents
+      description: The class of failure, named by what goes wrong — not one incident. Where you have seen it.
+    validations: {required: true}
+  - type: textarea
+    id: proposal
+    attributes:
+      label: The change
+      description: The rule, the table row or the invariant, and which layer owns it (cognition, control, host delivery).
+    validations: {required: true}
+  - type: textarea
+    id: proof
+    attributes:
+      label: How it is proved
+      description: The test that fails without the change.

@@ -9,53 +9,50 @@ up hours earlier.
 
 | Horizon | Default | Where | What happens |
 |---|---|---|---|
-| **Authoring soft reorient** | **30 min** | ``builder_idle_reset.AUTHORING_SOFT_REORIENT_SECONDS`` | Restorable Draft IR/nodes: stash + **Resume card**; live pending kept |
+| **Draft soft reorient** | host-set | the host's idle reset | Restorable draft: stash + **Resume card**; live pending kept |
 | **Session reorient (this module)** | **max(60m, suspended_ttl/6)** ≈ **4h** when TTL=24h | sole-continue + gate awaits | Resume card before continue acts |
-| **Hard wipe (no restorable IR)** | **2h** default (param ``conversation_idle_reset_seconds``) | builder empty pending only | Drop history; no silent IR wipe when restorable |
+| **Hard wipe (nothing restorable)** | **2h** default (``conversation_idle_reset_seconds``) | empty pending only | Drop history; never a silent wipe of restorable work |
 
 User-visible honesty: after these gaps, the product must say so (card), not
-silently re-enter multi-LLM continue. Builder soft path and this gate share
+silently re-enter a multi-call continue. The host's soft path and this gate share
 the same card type (``session_reorientation``).
 """
 from __future__ import annotations
 
+from conversation_control_plane import tables as _tables
+
+from conversation_control_plane.agent_spec import front_door_agent as _front_door_agent
+from conversation_control_plane.host import HOST as _HOST
 import datetime as dt
 import logging
 from typing import Any, Mapping
 
 from conversation_control_plane.contract import canonical_agent
-from conversation_control_plane.product_voice_terms import AGENT_WORDS, KIND_WORDS, kind_phrase
 
-# B-266 S2 (D6): the one table of agent and kind words (product_voice_terms).
-_AGENT_LABEL = AGENT_WORDS
+# Kind → user-facing stream label (sole-continue paints), from the host's words.
+def _kind_label() -> dict[str, str]:
+    return {k: w.title for k, w in _HOST.words.kind_words.items()}
 
-# Kind → user-facing stream label (sole-continue paints).
-_KIND_LABEL = {k: w.title for k, w in KIND_WORDS.items()}
+
+def __getattr__(name: str):
+    if name == "_KIND_LABEL":
+        return _kind_label()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Mid-flight markers that used to skip reorient (bug: silent continue after hours).
 _MIDFLIGHT_AWAITING = frozenset({"", "in_progress", "none", "null"})
 
 # Ledger ``awaiting`` tokens → product voice. Never paint raw snake_case
-# (conv_6a6dbadb: "Resuming … at **plan_act**").
-_AWAITING_LABEL: dict[str, str] = {
-    "plan_act": "your initiative plan",
-    "mapping_confirm": "confirming the plan overview",
+# ("Resuming … at **plan_act**").
+# The kernel's own waiting states; the host names its gates in ``session.awaiting_labels``.
+_KERNEL_AWAITING_LABEL: dict[str, str] = {
     "in_progress": "in-progress work",
     "in-progress work": "in-progress work",
-    "operational_metrics": "operational metrics",
-    "ir_review": "Draft IR review",
-    "awaiting_ir_confirmation": "Draft IR confirmation",
-    "awaiting_role_proposal_review": "staffed role review",
-    "role_proposal_review": "staffing",
-    "awaiting_commit_confirmation": "save confirmation",
-    "awaiting_domain_choice": "domain choice",
-    "awaiting_details": "waiting for more detail",
-    "staff_as_is_accept": "staffing the as-is workflow",
-    "staff_to_be_accept": "staffing the to-be workflow",
-    "cost_profile_save_confirm": "cost profile save",
-    "estimate_pending": "the cost estimate (not finished yet)",
     "the previous step": "where you left off",
 }
+AWAITING_LABELS = _tables.declare("session.awaiting_labels", _tables.MAP,
+    "Awaiting label -> the short phrase a person reads for it in a reorientation (product voice).",
+)
 
 
 def product_voice_awaiting_label(
@@ -76,21 +73,21 @@ def product_voice_awaiting_label(
     key = raw.casefold().replace(" ", "_").replace("-", "_")
     if key in _MIDFLIGHT_AWAITING or key in {"none", "null", ""}:
         return "in-progress work"
-    if key in _AWAITING_LABEL:
-        return _AWAITING_LABEL[key]
-    # Engagement-pack step_ids double as awaiting_detail
+    if key in AWAITING_LABELS:
+        return str(AWAITING_LABELS[key])
+    if key in _KERNEL_AWAITING_LABEL:
+        return _KERNEL_AWAITING_LABEL[key]
+    # A host's step ids may double as awaiting_detail
     try:
-        from conversation_control_plane.engagement_pack_contract import (
-            _STEP_LABELS,
-            step_label,
-        )
+        _STEP_LABELS = _HOST.words.step_labels
+        step_label = _HOST.words.step_label
 
         if key in _STEP_LABELS:
-            # Names the world the document contains (B-232), given the plan.
+            # Names the world the document contains, given the plan.
             return str(step_label(key, plan))
     except Exception:  # noqa: BLE001
         logging.getLogger(__name__).debug(
-            "pack step label lookup skipped",
+            "step label lookup skipped",
             exc_info=True,
         )
     # Already human prose (spaces / title words) — keep
@@ -128,11 +125,11 @@ def transport_resume_product_lead(
 
     Distinct from idle Resume: connection hiccup, not a multi-hour pause.
     Still names the live product stream when known — never generic
-    \"re-tap Apply this plan\" laundry (Draft IR thrash after brief disconnect).
+    \"re-tap Apply\" prompt (a draft re-run after a brief disconnect).
     """
     step = product_voice_awaiting_label(awaiting, plan=plan)
     kind_key = str(kind or "").strip()
-    stream = _KIND_LABEL.get(kind_key) if kind_key else None
+    stream = _kind_label().get(kind_key) if kind_key else None
     if step and step not in ("in-progress work", "where you left off"):
         return (
             f"**Connection restored** — still on **{step}**. "
@@ -163,7 +160,7 @@ def _humanize_age(minutes: float) -> str:
 
 SESSION_REORIENTATION_RESUME_ACTION = "resume_current_session"
 SESSION_REORIENTATION_START_FRESH_ACTION = "start_fresh"
-#: Parked inbound ask while Resume/Start Fresh is showing (conv_f182593a).
+#: Parked inbound ask while Resume/Start Fresh is showing.
 SESSION_REORIENTATION_PARKED_QUERY = "session_reorientation_parked_query"
 _PARKED_QUERY_MAX = 500
 # Chip grammar this module (and the status card) already emits — not NL.
@@ -172,11 +169,11 @@ _SESSION_REORIENT_NON_PARKABLE = frozenset({
     SESSION_REORIENTATION_START_FRESH_ACTION,
     "resume",
     "start fresh",
-    "continue",  # retired concept_thread send_text (conv_f182593a)
+    "continue",  # a retired chip's send_text
     "yes",
 })
 # Start Fresh success — same copy on the idle card *and* a minted fresh pane
-# (conv_f4fdae70: no pause card on the new thread).
+# (no pause card on the new thread).
 START_FRESH_LEAD = "Starting fresh. What would you like to work on next?"
 
 
@@ -184,7 +181,7 @@ def session_reorientation_stale_choice_lead() -> str:
     """Chip arrived when this thread has no Resume/Start Fresh card pending.
 
     Not \"pause card\" — the user may never have seen one here (Start Fresh
-    mints a fresh pane, conv_f4fdae70).
+    mints a fresh pane).
     """
     return (
         "That choice is no longer open on this chat. "
@@ -259,9 +256,12 @@ def _ack_covers_last_completed_turn(context: dict[str, Any] | None) -> bool:
 
 
 def _active_is_multi_turn_stream(active: dict[str, Any]) -> bool:
-    """True when ledger marks a multi-turn stream (sole-continue or builder)."""
+    """True when ledger marks a multi-turn stream (sole-continue or the committer)."""
+    from conversation_control_plane.kind_spec import draft_stream
+
+    _draft, _succ, _committer = draft_stream()
     kind = str(active.get("kind") or "").strip()
-    if kind == "workflow_build":
+    if _succ and kind == _succ:
         return True
     try:
         from conversation_control_plane.multi_turn_stream_contract import (
@@ -276,7 +276,9 @@ def _active_is_multi_turn_stream(active: dict[str, Any]) -> bool:
             exc_info=True,
         )
     agent = str(active.get("agent") or "").strip()
-    return agent in ("workflow_builder", "workflow_editor")
+    from conversation_control_plane.pre_decide_owner_contract import COMMITTER_AGENTS
+
+    return bool(agent) and agent in ({_committer} | set(COMMITTER_AGENTS)) - {""}
 
 
 def should_reorient_before_acting(
@@ -289,14 +291,14 @@ def should_reorient_before_acting(
 
     Fires for:
       - specific gate awaits (historical: confirm/domain/etc.)
-      - **any sole-continue / builder multi-turn stream** after the threshold,
+      - **any sole-continue / committer multi-turn stream** after the threshold,
         even when ``awaiting`` is ``in_progress`` (mid-stream continue)
 
     Does **not** fire when the user already acked Resume/Start Fresh for this
     gap, or when a reorient card is already pending.
 
     ``query`` is reserved for host short-circuits (finite chips still reorient —
-    honesty before mutative IR/repair acts after a long idle gap).
+    honesty before mutating acts after a long idle gap).
     """
     _ = query
     ctx = context or {}
@@ -335,51 +337,9 @@ def needs_session_reorientation_surface(
     """
     ctx = context or {}
     try:
-        from conversation_control_plane.commit_staffing_gate_contract import (
-            is_continue_to_staffing_token,
-        )
-        from conversation_control_plane.finite_ir_chip_exclusive_contract import (
-            classify_finite_act,
-        )
-
-        if is_continue_to_staffing_token(query) or classify_finite_act(query) in {
-            "accept_residuals",
-            "staff_provisional",
-        }:
-            return False
-        try:
-            from conversation_control_plane.rec20_continue_yield_contract import (
-                rec20_continue_must_yield,
-            )
-
-            if rec20_continue_must_yield(query):
-                # conv_5b220aa2: idle Confirm: run opened Resume/Start Fresh
-                # instead of running. Exact sim chips are not stale-gap talk.
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-        from conversation_control_plane.workflow_name_contract import (
-            save_name_token_owns_turn,
-        )
-        from conversation_control_plane.dispatch_phase import (
-            load_builder_pending_state,
-        )
-
-        pending = None
-        ctx = context or {}
-        tid = str(ctx.get("tenant_id") or "").strip()
-        cid = str(
-            ctx.get("conversation_id") or ctx.get("thread_id") or "",
-        ).strip()
-        if db is not None and tid and cid:
-            pending = load_builder_pending_state(db, tid, cid)
-        if save_name_token_owns_turn(
-            query,
-            pending=pending if isinstance(pending, dict) else None,
-            context=ctx,
-        ):
-            # Allow-table: exact Use-name under authoring is name-capture,
-            # not Resume (conv_5d17d831). Not a per-chip exception list.
+        # The open work answers this turn at once (a finite act of its own); the
+        # reorientation card must not interpose.
+        if _HOST.session.holds_off(db, query, ctx):
             return False
     except Exception:  # noqa: BLE001
         pass
@@ -393,7 +353,7 @@ def query_is_parkable_on_reorient(query: str) -> bool:
 
     Finite chips and the Resume/Start Fresh labels are not parked — those
     are the stale-confirm case this gate exists for. A real question is.
-    conv_f182593a: the return ask was dropped, then Continue was unarmed.
+    The return ask was dropped, then Continue was unarmed.
     """
     q = (query or "").strip()
     if not q:
@@ -410,12 +370,7 @@ def query_is_parkable_on_reorient(query: str) -> bool:
     except Exception:  # noqa: BLE001
         pass
     try:
-        from conversation_control_plane.finite_ir_chip_exclusive_contract import (
-            classify_finite_act,
-        )
-
-        act = classify_finite_act(q)
-        if act and act != "none":
+        if _HOST.session.is_finite(q):
             return False
     except Exception:  # noqa: BLE001
         pass
@@ -438,42 +393,10 @@ def try_package_parked_reorient_query(
     """Answer the parked inbound on Resume when the open stream is a concept thread.
 
     Other kinds still reopen their leaf; the parked ask becomes the chip
-    send_text there. conv_f182593a: Resume recapped 'questions about the
-    product' and never answered the return question.
+    send_text there; otherwise Resume recaps the thread and never answers
+    the question the person came back with.
     """
-    q = (query or "").strip()
-    if not q or str(kind or "").strip() != "concept_thread":
-        return None
-    try:
-        from api.services.bot0_product_knowledge import (
-            retrieve_concept_grounding,
-            search_product_knowledge,
-        )
-        from api.services.glossary_concept import package_glossary_concept_answer
-
-        grounded = retrieve_concept_grounding(db, q, tenant_id=tenant_id)
-        passages: list = []
-        if isinstance(grounded, dict) and grounded.get("grounded"):
-            passages = list(grounded.get("passages") or [])
-        if not passages:
-            passages = list(
-                search_product_knowledge(db, q, tenant_id=tenant_id) or []
-            )
-        packaged = package_glossary_concept_answer(
-            db,
-            tenant_id,
-            user_query=q,
-            passages=passages,
-            context=context if isinstance(context, dict) else None,
-        )
-        if isinstance(packaged, dict) and packaged.get("blocks"):
-            return packaged
-    except Exception:  # noqa: BLE001
-        logging.getLogger(__name__).debug(
-            "parked reorient query package skipped",
-            exc_info=True,
-        )
-    return None
+    return _HOST.session.answer_parked(db, tenant_id, query=query, context=context, kind=kind)
 
 
 def build_session_staleness_reorientation(
@@ -486,11 +409,11 @@ def build_session_staleness_reorientation(
     del db  # threshold already applied by caller; kept for API symmetry
     ctx = context or {}
     active = ctx.get("active_task") if isinstance(ctx.get("active_task"), dict) else {}
-    agent = canonical_agent(active.get("agent")) or active.get("agent") or "bot0"
-    label = _AGENT_LABEL.get(str(agent), str(agent))
+    agent = canonical_agent(active.get("agent")) or active.get("agent") or _front_door_agent()
+    label = _HOST.words.agent_words.get(str(agent), str(agent))
     kind = str(active.get("kind") or "").strip()
-    _ws_name = str(((active.get("payload") or {}) if isinstance(active.get("payload"), dict) else {}).get("workflow_name") or "").strip()
-    stream = kind_phrase(kind, work_system_name=_ws_name) or (f"work with the {label}" if label else "your work")
+    _payload = active.get("payload") if isinstance(active.get("payload"), dict) else {}
+    stream = _HOST.words.kind_phrase(kind, _payload) or (f"work with the {label}" if label else "your work")
     raw_awaiting = str(active.get("awaiting") or "").strip()
     _payload = active.get("payload") if isinstance(active.get("payload"), dict) else {}
     awaiting_voice = (
@@ -501,9 +424,9 @@ def build_session_staleness_reorientation(
     # _humanize_age already ends with "ago" / "just now" — do not append another.
     age = _humanize_age(gap)
     # Product voice: stream + optional stage — never raw plan_act / snake_case.
-    # Said ONCE (B-266 S2): the prose carries the message; the card keeps its
+    # Said ONCE: the prose carries the message; the card keeps its
     # title and the Resume / Start Fresh buttons (an empty summary is not
-    # drawn). "mid-workflow build" was internal phrasing (D6).
+    # drawn). Internal stage names are never shown.
     stage = f" — at {awaiting_voice}" if awaiting_voice and awaiting_voice != "in-progress work" else ""
     text = (
         f"We were in the middle of {stream}{stage}, about **{age}**. "

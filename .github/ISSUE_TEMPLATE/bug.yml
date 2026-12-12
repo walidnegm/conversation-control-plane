@@ -1,0 +1,28 @@
+name: Bug
+description: The control plane did something wrong, or failed to do what its contract says.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Name the contract or SDK section you expected to hold, if you know it.
+    validations: {required: true}
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: A minimal host loop or test — the turn, the ledger state before it, and the decision you got.
+    validations: {required: true}
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      options: [Package (src/conversation_control_plane), Reference host, Examples, Docs / SDK contract, Other]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: "`pip show conversation-control-plane`, or the commit you installed from"
+    validations: {required: true}

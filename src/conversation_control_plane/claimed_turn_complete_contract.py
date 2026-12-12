@@ -1,4 +1,4 @@
-"""TC-L — a claimed turn must complete.
+"""A claimed turn must complete.
 
 **Law (SDK TARGET):** if a claimant takes the turn it owes a complete
 outcome or an explicit refusal. Hollow = the turn **spoke** and
@@ -7,38 +7,40 @@ outcome or an explicit refusal. Hollow = the turn **spoke** and
 | Complete | Incomplete (hollow) |
 |----------|---------------------|
 | Control mutation (ledger begin/advance/complete) | Answer + stale ``active_task`` |
-| Declared read-only (glossary, inventory list) | Answer + no declaration |
+| Declared read-only (concept answer, inventory list) | Answer + no declaration |
 | Typed refuse | Half-answer / fail-soft with no awaiting |
 
 **Not** a ``chat()`` rewrite. Both host rails call
 :func:`finalize_claimed_turn`:
 
-* ``bot0._validate_output`` (inline chat)
-* ``workflow_builder_turn`` **after** the ledger mirror (async worker)
+* the host's output validation (inline chat)
+* the host's async worker turn, **after** the ledger mirror
 
 Worker re-entry sets :func:`set_defer_plane_report` so the inline rail does
-not fire ``turn_plane_unmoved`` **before** the worker writes the ledger
-(conv_4ac10b7c Continue to staffing).
+not fire ``turn_plane_unmoved`` **before** the worker writes the ledger.
 
 Fat-leaf answers must arm the matching ``awaiting``
-(:func:`fat_leaf_awaiting_matches` · ``ledger_phase_awaiting_from_blocks``).
+(:func:`fat_leaf_awaiting_matches` · the host's ``pending.phase_from_delivery``).
 
-Incident: ``conv_4ac10b7c``. Failure class: ``claimed_turn_incomplete``.
+Failure class: ``claimed_turn_incomplete``.
 """
 from __future__ import annotations
 
+from conversation_control_plane import tables as _tables
+from conversation_control_plane.host import HOST as _HOST
 from typing import Any
 
 FAILURE_CLASS = "claimed_turn_incomplete"
-INCIDENT = "conv_4ac10b7c"
 SDK_ANCHOR = "sdk-target-claimed-turn-complete"
 
 #: Pickers whose finite grammar is a chip, not yes/ok. Exact confirm here is
 #: fail-soft: re-show the card. Confirm that ADVANCES a gate lives in
-#: ``CONFIRM_AWAITING_GATES`` (IR / commit / review) — not this set.
-#: conv_7eb60d26 / conv_40db3389: domain picker on screen, user typed "ok",
-#: continue cleared awaiting and the LLM answered with blocks=[].
-FAT_LEAF_CONFIRM_IS_NOT_ADVANCE: frozenset[str] = frozenset({"domain"})
+#: ``CONFIRM_AWAITING_GATES`` (the host's confirm gates) — not this set.
+#: The host's pickers (awaiting labels), in ``claimed.fat_leaf_awaiting``: a picker on
+#: screen answered with "ok" re-shows the card rather than clearing the wait.
+FAT_LEAF_CONFIRM_IS_NOT_ADVANCE = _tables.declare("claimed.fat_leaf_awaiting", _tables.SET,
+    "Awaiting labels of the host's chip pickers: an exact confirm there re-shows the card, it does not advance.",
+)
 
 
 def claimed_turn_is_complete(
@@ -48,7 +50,7 @@ def claimed_turn_is_complete(
     read_only_declared: bool,
     typed_refuse: bool = False,
 ) -> bool:
-    """True when an answering turn satisfied TC-L."""
+    """True when an answering turn satisfied the claimed-turn law."""
     if not answered:
         return True
     return bool(plane_moved or read_only_declared or typed_refuse)
@@ -60,12 +62,10 @@ def fat_leaf_awaiting_matches(
 ) -> bool:
     """Shipped fat leaf must match ledger awaiting (or there is no fat leaf)."""
     try:
-        from conversation_control_plane.dispatch_phase import (
-            ledger_phase_awaiting_from_blocks,
-        )
+        _phase_from_delivery = _HOST.pending.phase_from_delivery
     except Exception:  # noqa: BLE001
         return True
-    _phase, expected = ledger_phase_awaiting_from_blocks(blocks)
+    _phase, expected = _phase_from_delivery(blocks)
     if not expected:
         return True
     return str(awaiting or "").strip() == str(expected).strip()
@@ -81,51 +81,43 @@ def arm_fat_leaf_awaiting(
 ) -> str | None:
     """Write the awaiting the shipped card implies. Returns what it armed.
 
-    **The inline half of TC-L.** ``ledger_phase_awaiting_from_blocks`` already
-    knows that a ``workflow_domain_picker`` means ``awaiting="domain"`` — the
-    map is right and has been. Only the async worker ever *wrote* it. On the
+    **The inline half of the claimed-turn law.** The host's ``pending.phase_from_delivery``
+    already knows which awaiting a delivered card implies — the map is right
+    and has been. Only the async worker ever *wrote* it. On the
     inline rail the same derivation was called for one purpose: to decide
     whether to put ``fat_leaf_awaiting_mismatch`` in a log line.
 
     So a card asking a bounded question could reach the user with the ledger
-    owning nothing, and the next turn had nothing to continue — AGENTS §2
-    *open-leaf arming*: the package that asks must arm who owns the reply.
+    owning nothing, and the next turn had nothing to continue. *Open-leaf
+    arming*: the package that asks must arm who owns the reply.
 
-    Incident ``conv_40db3389``: staffing accepted, the domain picker shipped,
-    ``awaiting`` stayed null while ``phase`` said ``domain_picker``, and "ok"
+    For example: a step was accepted, a picker card shipped,
+    ``awaiting`` stayed null while ``phase`` named the picker, and "ok"
     fell through to the conversational LLM — *"Great! If you have any more
-    questions…"* — with ``blocks=[]``. Measured at the time: **20 of 138** live
-    ``workflow_build`` tasks held a phase and no awaiting, and
-    ``domain_picker`` appeared BOTH armed (2) and unarmed (1), which is the
-    two-rails signature rather than randomness.
+    questions…"* — with ``blocks=[]``. Live tasks held a phase and no awaiting, and the same phase
+    appeared both armed and unarmed, which is the two-rails signature rather
+    than randomness.
 
     Deliberately narrow, because an arming write is an authority:
 
-    * only for a block type in the closed ``_FAT_LEAF_LEDGER`` map;
+    * only for a card the host maps to a phase (``pending.phase_from_delivery``);
     * only when an active task **already exists** — this never mints one
       (``threadless_turn_bind_contract``: protocol surfaces do not mint);
     * only when the task's agent owns the card;
     * only when the derived awaiting **differs**, so it is idempotent;
     * never raises — a turn must not fail because its bookkeeping did.
 
-    ``blocks=`` is the delivery-choke-point entry (2026-09-16). This was wired
-    to ONE rail — ``_finalize_result``, 37 call sites — while **149** leaves in
-    bot0.py return straight through ``_validate_output`` / ``_deliver_grounded``
-    and never reached it. Every ``pre_decide_short_circuit`` leaf is in that
-    second group, so a code-dispatch host could ship a Draft IR card with the
-    ledger owning nothing. Measured: all **5** post-fix ``workflow_ir_review``
-    asks-without-a-reader were such leaves — ``authoring_checkpoint`` (3,
-    09-11) and ``ir_gate_finite_token_worker_exclusive`` (2, 09-14, in
-    ``conv_4ac10b7c`` — this contract's own anchor incident). Same shape as the
-    path picker before ``arm_discovery_path_pick`` moved to the choke point:
+    ``blocks=`` is the delivery-choke-point entry. This was wired
+    to one rail of the host's while many of its leaves returned by other
+    paths and never reached it, so a code-dispatch host could ship a review
+    card with the ledger owning nothing. Same shape as a path picker armed
+    anywhere but the choke point:
     *a leaf gets its reader by rendering the block, not by remembering to.*
     """
     if db is None or not conversation_id:
         return None
     try:
-        from conversation_control_plane.dispatch_phase import (
-            ledger_phase_awaiting_from_blocks,
-        )
+        _phase_from_delivery = _HOST.pending.phase_from_delivery
         from conversation_control_plane.ledger import (
             get_control_state,
             update_phase,
@@ -137,7 +129,7 @@ def arm_fat_leaf_awaiting(
         answer = result.get("answer") if isinstance(result, dict) else None
         blocks = answer.get("blocks") if isinstance(answer, dict) else None
     try:
-        phase, awaiting = ledger_phase_awaiting_from_blocks(blocks)
+        phase, awaiting = _phase_from_delivery(blocks)
     except Exception:  # noqa: BLE001
         return None
     if not awaiting:
@@ -172,8 +164,8 @@ def arm_fat_leaf_awaiting(
 
 
 #: How far back to look for the card the reader was actually shown. A hollow
-#: turn can follow it, so "the last message" is not the answer — measured on
-#: 2026-09-14, 6 of 15 recoverable threads needed more than one step back.
+#: turn can follow it, so "the last message" is not the answer: a stranded
+#: thread often needs more than one step back.
 STRANDED_LOOKBACK_MESSAGES: int = 8
 
 
@@ -189,14 +181,12 @@ def heal_stranded_awaiting(
     ``arm_fat_leaf_awaiting`` stops new strandings; it cannot reach the ones
     that already exist, and those threads are stuck precisely because nothing
     ships a card any more — the turn falls through to prose, so there is
-    nothing to arm from. Measured 2026-09-14: **20** live ``workflow_build``
-    tasks held a phase and no awaiting, **15** recoverable this way.
+    nothing to arm from: a task that holds a phase and no awaiting is
+    usually recoverable this way.
 
     Why it scans back rather than reading the last message: the hollow turn
     that strands a thread is itself the newest message, and it buried the card.
-    ``conv_40db3389``'s domain picker is one step behind *"Great! If you have
-    any more questions…"*. Reading only the last message recovers 9 of 20; the
-    scan recovers 15.
+    A picker one step behind a generic reply is found only by the scan.
 
     Narrow for the same reason arming is: a phase with no awaiting, an agent
     that owns it, and a card in the closed map. Never mints, never raises, and
@@ -218,9 +208,7 @@ def heal_stranded_awaiting(
 
         from sqlalchemy import text as _text
 
-        from conversation_control_plane.dispatch_phase import (
-            ledger_phase_awaiting_from_blocks,
-        )
+        _phase_from_delivery = _HOST.pending.phase_from_delivery
         from conversation_control_plane.ledger import update_phase
 
         rows = db.execute(
@@ -242,7 +230,7 @@ def heal_stranded_awaiting(
             except Exception:  # noqa: BLE001
                 continue
         try:
-            found_phase, awaiting = ledger_phase_awaiting_from_blocks(blocks)
+            found_phase, awaiting = _phase_from_delivery(blocks)
         except Exception:  # noqa: BLE001
             continue
         if not awaiting:
@@ -274,9 +262,9 @@ def confirm_fails_soft_to_redisplay(
 ) -> bool:
     """True when yes/ok must re-show the fat leaf, not advance or LLM.
 
-    Domain chips are the grammar. ``ok`` is not a domain. Clearing awaiting
-    on continue then handing the turn to the builder LLM is how
-    conv_7eb60d26 sat mute until refresh.
+    The card's chips are the grammar. ``ok`` is not a pick. Clearing awaiting
+    on continue then handing the turn to the agent's model leaves the
+    conversation mute until a refresh.
     """
     aw = str(awaiting or "").strip()
     if aw not in FAT_LEAF_CONFIRM_IS_NOT_ADVANCE:
@@ -296,15 +284,9 @@ def confirm_fails_soft_to_redisplay(
 def _fat_leaf_type(blocks: Any) -> str:
     """Which card the reader is looking at — for the report, not for policy."""
     try:
-        from conversation_control_plane.dispatch_phase import (
-            _FAT_LEAF_LEDGER,
-        )
+        return str(_HOST.pending.delivered_card(blocks) or "") or "?"
     except Exception:  # noqa: BLE001
         return "?"
-    for b in (blocks or []):
-        if isinstance(b, dict) and str(b.get("type") or "") in _FAT_LEAF_LEDGER:
-            return str(b.get("type"))
-    return "?"
 
 
 def finalize_claimed_turn(
@@ -352,7 +334,6 @@ def finalize_claimed_turn(
 
 __all__ = [
     "FAILURE_CLASS",
-    "INCIDENT",
     "SDK_ANCHOR",
     "STRANDED_LOOKBACK_MESSAGES",
     "FAT_LEAF_CONFIRM_IS_NOT_ADVANCE",

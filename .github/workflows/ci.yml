@@ -1,0 +1,131 @@
+name: Build and test
+
+# How a change lands: branch from main, push the branch, open a pull request into main. This
+# workflow runs on the pull request; main is protected, so a pull request merges only when the
+# required checks pass (Tests (Python 3.11), Tests (Python 3.12), Package builds and installs) and a
+# maintainer merges it. It runs again on main after the merge.
+#
+# A change that touches only documentation (docs/, top-level *.md, LICENSE, issue templates) still
+# runs both jobs, so the required checks report; it runs the tests (some read the docs) and skips
+# the examples and the package build. A path filter on the trigger would skip the workflow instead,
+# the required checks would never report, and the pull request could not merge.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Shown as the check's name; the branch ruleset requires checks by this name.
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    # The reference host (examples/library_desk) keeps its ledger in Postgres: the kernel's
+    # storage is JSONB, so the end-to-end loop runs against the real thing, not a stand-in.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: reference
+          POSTGRES_PASSWORD: reference
+          POSTGRES_DB: reference
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U reference"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: What changed
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          docs_only=false
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ -n "$BASE" ] \
+             && ! echo "$BASE" | grep -qx '0*' && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only "$BASE" HEAD)
+            code=$(printf '%s\n' "$files" | grep -Ev '^(docs/|LICENSE$|\.github/ISSUE_TEMPLATE/|[^/]+\.md$)' || true)
+            if [ -n "$files" ] && [ -z "$code" ]; then
+              docs_only=true
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "Documentation only: $docs_only"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Tests
+        run: pytest -q --tb=short
+      - name: Examples run end to end (the reference host)
+        if: steps.changes.outputs.docs_only != 'true'
+        env:
+          REFERENCE_DATABASE_URL: postgresql+psycopg2://reference:reference@localhost:5432/reference
+        run: |
+          pip install psycopg2-binary langgraph
+          python examples/e2e_host_loop.py
+          python examples/declared_vs_inferred.py
+          # One host loop, three ways to run the agent; the host is the only ledger writer.
+          python examples/integrations/plain_python.py
+          python examples/integrations/openai_tool_loop.py
+          python examples/integrations/langgraph_specialist.py
+
+  package:
+    name: Package builds and installs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: What changed
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          docs_only=false
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ -n "$BASE" ] \
+             && ! echo "$BASE" | grep -qx '0*' && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only "$BASE" HEAD)
+            code=$(printf '%s\n' "$files" | grep -Ev '^(docs/|LICENSE$|\.github/ISSUE_TEMPLATE/|[^/]+\.md$)' || true)
+            if [ -n "$files" ] && [ -z "$code" ]; then
+              docs_only=true
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "Documentation only: $docs_only"
+      - uses: actions/setup-python@v5
+        if: steps.changes.outputs.docs_only != 'true'
+        with:
+          python-version: "3.12"
+      - name: Build sdist/wheel
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          pip install build
+          python -m build
+      - name: Install wheel
+        if: steps.changes.outputs.docs_only != 'true'
+        # Installed outside the checkout, so the import proves the wheel, not the source tree.
+        run: |
+          pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import conversation_control_plane as c; from conversation_control_plane import decide, ledger; print(c.__name__, 'installed')"

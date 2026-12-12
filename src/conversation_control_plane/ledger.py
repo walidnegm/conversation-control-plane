@@ -1,14 +1,10 @@
 """Ledger — the single writer for all conversation control state.
 
-Implements the API sketched in the epic (with review-driven clarifications).
-
 All writes to control keys (pending_switch, active_task, suspended_tasks,
-and the transitional legacy advisor flags during P2) MUST go through this module.
+and the host's registered control keys) MUST go through this module.
 
-It generalizes the safe jsonb primitives that were proven in the Stage-1 shim
-(`api/services/conversation_control_state.py`). During P2a/P2b the shim remains
-for P0/P1 compatibility and worker handoff paths; new code uses the ledger
-directly. Post-P3b the shim can be retired.
+It generalizes safe jsonb primitives: every control-key write is one statement
+on the conversation row, so concurrent writers cannot interleave half a change.
 
 Write discipline (invariants 7 + 8):
 - Per-key jsonb_set / jsonb - array (never whole-blob read-modify-write for control keys).
@@ -17,6 +13,10 @@ Write discipline (invariants 7 + 8):
 """
 from __future__ import annotations
 
+from conversation_control_plane.agent_spec import front_door_agent as _front_door_agent
+from conversation_control_plane.host import HOST as _HOST
+from conversation_control_plane import tables as _tables
+from collections.abc import Mapping
 import datetime as dt
 import json
 import logging
@@ -26,43 +26,19 @@ from typing import Any, Literal, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-try:
-    from api.services.event_logger import log_platform_event
-except ImportError:  # public extract without monorepo host
-    def log_platform_event(*_a: Any, **_k: Any) -> None:  # type: ignore[misc]
-        return None
+def log_platform_event(*args: Any, **kwargs: Any) -> Any:
+    """The host's platform event sink (``HOST.events``), read at call time."""
+    return _HOST.events.log_platform_event(*args, **kwargs)
 
 logger = logging.getLogger(__name__)
 
-# Inlined from the former Stage-1 shim (now retired for the ledger writer per P3b).
 # These are the minimal primitives needed for single-writer control key updates.
-# The old conversation_control_state.py can remain for transitional P0/P1 shim callers
-# but ledger no longer delegates to it.
-try:
-    from api.services import conversation_staleness as _staleness
-except ImportError:  # public extract — use hardcoded TTL defaults
-    class _StalenessFallback:
-        _DEFAULTS = {
-            "control_pending_switch_ttl_minutes": 30.0,
-            "control_suspended_task_ttl_hours": 24.0,
-            "turn_claim_ttl_seconds": 240.0,
-            "turn_claim_orphan_steal_seconds": 30.0,
-        }
-
-        @classmethod
-        def default(cls, key: str) -> float:
-            return float(cls._DEFAULTS.get(key, 0.0))
-
-        @classmethod
-        def resolve_global(cls, _db: Any, key: str) -> float:
-            return cls.default(key)
-
-    _staleness = _StalenessFallback()  # type: ignore[assignment]
+from conversation_control_plane.host import horizons as _staleness  # noqa: E402
 
 
 def _pending_switch_ttl_minutes(db: Session | None = None) -> float:
-    # Keep the historical default visible in source; runtime authority is the
-    # system-wide simulation_parameters chain (__default__ + bot0-platform).
+    # Keep the default visible in source; runtime authority is the host's
+    # horizons (``host.horizons``).
     _staleness.default("control_pending_switch_ttl_minutes")
     return float(_staleness.resolve_global(db, "control_pending_switch_ttl_minutes"))
 
@@ -125,8 +101,7 @@ def _pending_switch_is_stale(
     return age is not None and age > _pending_switch_ttl_minutes(db)
 
 
-# Public surface (promoted from retired Stage-1 shim for single-writer centralization post-P3b).
-# Callers (bot0, router, worker, persistence) now import from ledger.
+# Public surface: callers import these from the ledger, the single writer.
 def build_pending_switch(
     *,
     from_agent: str,
@@ -178,8 +153,7 @@ def suspended_task_ttl_minutes(db: Session | None = None) -> float:
 def strip_private_stage1_updates(
     updates: dict | None,
 ) -> tuple[dict, dict[str, Any]]:
-    """Remove Stage-1-only helper keys before persistence (inlined from the
-    retired shim — single-writer consolidation)."""
+    """Remove private helper keys before persistence."""
     cleaned = dict(updates or {})
     metadata = {
         "pending_switch_resolution": cleaned.pop("_pending_switch_resolution", None),
@@ -196,9 +170,7 @@ def set_pending_switch_source_message_id(
     tenant_id: str,
     source_message_id: str,
 ) -> None:
-    """Fill in ``pending_switch.source_message_id`` after the user row exists.
-    (Consolidated here as part of single-writer retirement of the Stage-1 shim.)
-    """
+    """Fill in ``pending_switch.source_message_id`` after the user row exists."""
     db.execute(
         text(
             """
@@ -284,9 +256,9 @@ def _clear_context_keys(
         return
     # Bump _control_revision in the same statement: any control-key clear is a
     # control mutation, and the monotonic revision is what the decision envelope
-    # validates against (epic §8.2). Optional expected_version is Model A
+    # validates against. Optional expected_version is Model A
     # fencing: bound as NULL when absent, which leaves the update unfenced —
-    # the statement itself never changes shape (B-201 SS-10).
+    # the statement itself never changes shape.
     result = db.execute(
         text(
             """
@@ -345,7 +317,7 @@ def _set_jsonb_key(
     if key not in allowed:
         raise ValueError(f"Unsupported control key: {key}")
     # Set the control key AND bump _control_revision atomically in one UPDATE.
-    # control_revision is monotonic metadata about control coherence (epic §8.2),
+    # control_revision is monotonic metadata about control coherence,
     # not rich content — it stays consistent with the lightweight-ledger model.
     # Optional Model A fence: NULL ``expected_version`` leaves it unfenced.
     result = db.execute(
@@ -397,7 +369,7 @@ _CONTROL_KEYS = set(LEDGER_MUTABLE_PROJECTION_KEYS)
 
 
 # -----------------------------------------------------------------------------
-# Public ledger API (matches epic + TurnPlan / ControlState in contract.py)
+# Public ledger API (TurnPlan / ControlState live in contract.py)
 # -----------------------------------------------------------------------------
 
 def get_control_state(
@@ -407,9 +379,8 @@ def get_control_state(
 ) -> dict[str, Any]:
     """Return the current control snapshot for a conversation.
 
-    In P2a this is mostly a read of the context JSONB (plus the persisted
-    agent_type column as summary). Later it may be promoted to a dedicated
-    table if write/query patterns justify it (the post-P3b checkpoint).
+    A read of the context JSONB (plus the persisted agent_type column as
+    summary).
     """
     row = db.execute(
         text(
@@ -437,10 +408,10 @@ def get_control_state(
             t for t in (context.get("suspended_tasks") or [])
             if isinstance(t, dict)
         ],
-        # Monotonic control-coherence counter (epic §8.2). Decision envelopes are
+        # Monotonic control-coherence counter. Decision envelopes are
         # issued against this; a worker compares it to detect a stale decision.
         "control_revision": int(context.get("_control_revision") or 0),
-        # Durable orchestrator plan (P4). Must be returned here or decide_turn's
+        # Durable orchestrator plan. Must be returned here or decide_turn's
         # plan-precedence check (current_plan = control.get("plan")) can never see it.
         "plan": context.get("plan") if isinstance(context.get("plan"), dict) else None,
     }
@@ -466,7 +437,7 @@ def get_control_revision(
     return int(row[0]) if row and row[0] is not None else 0
 
 
-# S5: unified handoff primitive (silent, accepted, decide_turn, drafting, editor).
+# Unified handoff primitive (silent, accepted, decide_turn, draft stream, specialist).
 def handoff(
     db: Session,
     tenant_id: str,
@@ -488,7 +459,7 @@ def handoff(
     Pending switch → atomic ``accept_switch``. Otherwise suspend a foreign
     active task and ``begin_task`` the target. ``decide_turn`` keeps the
     default phase/awaiting; silent/accepted chat passes ready/task_request.
-    Callers that need a fat payload (drafting) pass ``begin_payload`` —
+    Callers that need a fat payload (the draft kind) pass ``begin_payload`` —
     they must not ``begin_task`` again after this returns.
     """
     from conversation_control_plane.contract import ledger_kind_for_agent
@@ -514,7 +485,7 @@ def handoff(
                 kind=kind,
                 payload=payload,
             )
-            return begun if isinstance(begun, dict) else _handoff_result("bot0", target)
+            return begun if isinstance(begun, dict) else _handoff_result(_front_door_agent(), target)
         except Exception:  # noqa: BLE001
             return {}
     pending = pending_switch
@@ -527,7 +498,7 @@ def handoff(
         at = st.get("active_task") if isinstance(st, dict) else None
         cur = _canonical_agent(
             (at or {}).get("agent") if isinstance(at, dict) else None,
-        ) or "bot0"
+        ) or _front_door_agent()
     has_pending = isinstance(pending, dict) and bool(pending.get("to_agent"))
     if has_pending:
         try:
@@ -538,12 +509,12 @@ def handoff(
                 begin_pending_ref=begin_pending_ref or f"handoff:{target}:{cid}",
                 begin_kind=kind,
                 begin_payload=payload,
-                skip_begin=(target == "bot0"),
+                skip_begin=(target == _front_door_agent()),
             )
             return _handoff_result(cur, target)
         except Exception:  # noqa: BLE001
             logger.debug("handoff accept_switch failed; transfer", exc_info=True)
-    if cur and cur not in (target, "bot0"):
+    if cur and cur not in (target, _front_door_agent()):
         try:
             suspend_active(db, tenant_id, cid, reason=reason or "handoff")
         except Exception:  # noqa: BLE001
@@ -554,7 +525,7 @@ def handoff(
         )
     except Exception:  # noqa: BLE001
         logger.debug("handoff resolve_switch skipped", exc_info=True)
-    if target != "bot0":
+    if target != _front_door_agent():
         try:
             begin_task(
                 db, tenant_id, cid,
@@ -573,7 +544,7 @@ def handoff(
 
 def _handoff_result(cur: str, target: str) -> dict[str, Any]:
     return {
-        "agent_type": None if target == "bot0" else target,
+        "agent_type": None if target == _front_door_agent() else target,
         "_handoff_silent": True,
         "_handoff_from_agent": cur,
         "_handoff_to_agent": target,
@@ -604,10 +575,8 @@ def propose_switch(
     # A SWITCH TO THE AGENT ALREADY IN CONTROL IS NOT A SWITCH.
     # Proposing one arms pending_switch, journals switch_proposed, AND emits
     # task_suspended — so the turn suspends the very task doing the work in
-    # order to ask whether to hand over to itself. conv_debaea7b journalled
-    # two of these back to back (from_agent == to_agent == workflow_builder)
-    # while three task ids were being minted; the turn ran 228s and ended on
-    # "What would you like to work on?".
+    # order to ask whether to hand over to itself, and the work stops while the
+    # person is asked a question that has no answer.
     if _canonical_agent(from_agent) == _canonical_agent(to_agent):
         logger.info(
             "propose_switch refused self-switch agent=%s conv=%s",
@@ -729,18 +698,9 @@ def resolve_switch(
                 return payload.get("pending")
             return {"_idempotent": True, "command_id": cmd}
     except Exception:  # noqa: BLE001
-        pass
+        logger.debug("resolve_switch: best-effort step skipped", exc_info=True)
 
-    db.execute(
-        text(
-            """
-            SELECT 1 FROM conversations
-             WHERE conversation_id = :cid AND tenant_id = :tid
-             FOR UPDATE
-            """
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     assert_expected_version(db, tenant_id, conversation_id, expected_version)
 
     current = get_control_state(db, tenant_id, conversation_id)
@@ -882,10 +842,10 @@ def set_pending_question(
     purpose: str = "",
     asked: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Record a bot0 detour disambiguation that owns the next pick reply.
+    """Record a detour disambiguation that owns the next pick reply.
 
-    ``purpose`` isolates ordinals across multi-turn streams (cost vs inventory vs
-    scorecards) — see ``task_pin_contract.PURPOSE_*``.
+    ``purpose`` isolates ordinals across multi-turn streams: a pick armed for one
+    stream's purpose does not answer another's. The purposes are the host's.
 
     ARMING A QUESTION IS MOVING THE PLANE. Until now ``mark_plane_moved`` had
     exactly one caller — the journal — so a turn that asked the user something
@@ -893,15 +853,12 @@ def set_pending_question(
     beginning, advancing or completing a task… the next turn will have nothing
     to continue."
 
-    That is false, and measurably so. conv_25f2def2 delivered the discovery
-    path picker, armed `intent_clarify` / `clarify_path` with candidates, and
-    was reported unmoved anyway — the warning even listed `intent_clarify` in
-    its own `extra=` field while not counting it. `discovery_detour` is the
-    top entry in `turn_plane_unmoved` at 443 events, and this inflates it.
+    That is false: a turn that delivers a picker and arms a pending question
+    with candidates has moved the plane, even though no task began.
 
-    It matters because the genuine cases hide behind the noise: conv_d262d344,
-    where the turn fell through to the Bot0 Assistant blurb, armed NOTHING and
-    is the one that made the user repeat themselves. A warning that fires on
+    It matters because the genuine cases hide behind the noise: a turn that
+    falls through to a generic answer and arms NOTHING is the one that makes
+    the person repeat themselves. A warning that fires on
     both is an instrument that does not exist — which is what the plane
     contract's own docstring says about warnings nobody reads.
     """
@@ -926,7 +883,7 @@ def set_pending_question(
         value=payload,
     )
     # Residual snapshot for intent_clarify: after a path resolves, live pending
-    # is cleared but older chips may still fire bare ordinals (conv_5b54e526:
+    # is cleared but older chips may still fire bare ordinals (
     # pick 3 → design leaf; later click 4 on same menu → menu echo). Residual
     # lets finite resolve survive until TTL / next open.
     if (kind or "").strip() == "intent_clarify":
@@ -963,7 +920,7 @@ def set_pending_question(
 
         mark_plane_moved("pending_question")
     except Exception:  # noqa: BLE001 — telemetry never breaks a turn
-        pass
+        logger.debug("set_pending_question: best-effort step skipped", exc_info=True)
     return payload
 
 
@@ -1001,14 +958,11 @@ def _sync_agent_type_column(
     tenant_id: str,
     agent: Optional[str],
 ) -> None:
-    """T2 (turn-integrity epic): write-through the conversations.agent_type
+    """Write-through the conversations.agent_type
     summary column. The ledger's active_task.agent is THE authority for who
     owns the conversation; the column is a denormalized summary the ledger
     maintains on every transition so live readers (context hydration, sticky
-    gates, guardrail agent resolution) can never diverge from the ledger.
-    This retires the P2a-era rule that the ledger must not touch the column —
-    that rule was correct in shadow mode and wrong once decide_turn became
-    authoritative (the D1 flip)."""
+    gates, guardrail agent resolution) can never diverge from the ledger."""
     if not agent:
         return
     db.execute(
@@ -1032,8 +986,8 @@ def sync_agent_type_summary(
     agent: Optional[str],
 ) -> Optional[str]:
     """The ONLY sanctioned agent_type column write outside the ledger's own
-    transitions (T2). Callers that used to write the column directly (the
-    Stage-1 shim on the router + worker result paths) route through here.
+    transitions. Callers that used to write the column directly route
+    through here.
 
     Reconciling: while a task is ACTIVE, the ledger is the authority — a
     requested summary that disagrees with active_task.agent is overridden to
@@ -1073,22 +1027,32 @@ def _canonical_agent(name: str | None) -> str:
 def _pending_ref_object(ref: str | None) -> str:
     """The object a pending_ref names, with its stage prefix removed.
 
-    ``workflow_builder:conv_x`` and ``pending_workflow:conv_x`` are the same
-    builder state seen at two stages, not two different things.
+    ``<committer>:conv_x`` and ``<pending store>:conv_x`` are the same
+    state seen at two stages, not two different things.
     """
     r = (ref or "").strip()
     return r.split(":", 1)[1].strip() if ":" in r else r
 
 
-# Kinds that carry the user's typed process description. A cost_out or cyber
-# task must not inherit a workflow seed.
-_SEED_BEARING_KINDS = ("drafting", "workflow_build")
+def _draft_stream_kind() -> str:
+    from conversation_control_plane.kind_spec import draft_stream
+
+    return draft_stream()[0]
+
+
+def _seed_bearing_kinds() -> tuple[str, ...]:
+    """Kinds that carry the user's typed process description: the draft stream's draft and
+    successor. Any other task must not inherit a seed."""
+    from conversation_control_plane.kind_spec import draft_stream
+
+    draft, successor, _committer = draft_stream()
+    return tuple(k for k in (draft, successor) if k)
 
 
 def _stranded_intake_seed(
     db: Session, tenant_id: str, conversation_id: str,
 ) -> str:
-    """Most recent intake_seed parked on a suspended drafting task.
+    """Most recent intake_seed parked on a suspended seed-bearing task.
 
     Read-only recovery for the suspend-then-begin ordering: the seed outlives
     the task that captured it, because the user should never be asked to
@@ -1102,7 +1066,7 @@ def _stranded_intake_seed(
         for entry in reversed(suspended):  # most recently suspended first
             if not isinstance(entry, dict):
                 continue
-            if str(entry.get("kind") or "").strip() not in _SEED_BEARING_KINDS:
+            if str(entry.get("kind") or "").strip() not in _seed_bearing_kinds():
                 continue
             payload = entry.get("payload")
             if not isinstance(payload, dict):
@@ -1133,15 +1097,15 @@ def begin_task(
     """Start (or re-start) an active task. Single writer.
 
     Called from decide_turn (when it decides an active_task should exist) and
-    from the mirrors in bot0.py / worker. Writes the JSONB ledger keys AND
-    writes-through the conversations.agent_type summary column (T2) so the
+    from the host's mirrors (request and worker paths). Writes the JSONB ledger keys AND
+    writes-through the conversations.agent_type summary column so the
     two can no longer diverge.
 
     Model A: assigns immutable ``task_id``, appends ``task_began`` journal row
     (when events table exists), and emits platform telemetry.
 
-    ``kind`` names a sub-flow the agent owns (e.g. "drafting"); ``payload`` is
-    thin control metadata (pins/gates) — never IR/graph blobs.
+    ``kind`` names a sub-flow the agent owns (e.g. "loan"); ``payload`` is
+    thin control metadata (pins/gates) — never large artifacts.
     ``expected_version`` fences the projection write (None = no fence).
     """
     from conversation_control_plane.ledger_journal import (
@@ -1206,30 +1170,23 @@ def begin_task(
     # and the guard can never match. Every re-entry therefore created a NEW
     # task_id while completions still referenced the old one.
     #
-    # conv_c3aacaed seq 144-150, four passes inside 0.4s:
-    #   144 began 7700ac78 / 145 completed 7700ac78   (paired)
-    #   146 began a26debfb / 147 completed b99d8ca3   (never begun here)
-    #   148 began 1cc58f91 / 149 completed 061e7a96   (never begun here)
-    #   150 began 4abe4b28 -- never completed, left armed for 11h
-    #
-    # That orphan is what resumption later read as "still mid initiative plan".
+    # Four quick re-entries then leave three completions naming tasks that were
+    # never begun, and one begun task that is never completed. That orphan is
+    # what resumption later reads as work still in progress.
     # This is the identity half of the rule the payload logic below already
     # states: a begin with no explicit id means "start or continue this task",
     # never "mint a second one alongside it".
     # pending_ref NAMES THE OBJECT; ITS PREFIX IS A STAGE, NOT AN IDENTITY.
     #
-    # One workflow_build task passes through workflow_builder:<conv> while in
-    # progress, then pending_workflow:<conv> at ir_review, and mid-flight
-    # begins can carry none at all. Comparing the raw string made each of
+    # One task can pass through ``<committer>:<conv>`` while in progress, then
+    # ``<pending store>:<conv>`` at its review gate, and mid-flight begins can
+    # carry none at all. Comparing the raw string made each of
     # those a DIFFERENT logical task, so the identity rule below — added
     # precisely to stop re-entry minting orphans — minted one at every stage
     # transition instead.
     #
-    # conv_debaea7b, one turn, three ids for one task:
-    #   seq 3  workflow_builder:conv_debaea7b   task_f4ad1dc4
-    #   seq 6  (null)                           task_44a8443a
-    #   seq 7  pending_workflow:conv_debaea7b   task_ba8d1db4
-    # The turn ran 228s and answered "What would you like to work on?".
+    # One turn could then journal three task ids for one task: one per prefix,
+    # and one for the begin that carried no ref.
     #
     # So compare the object after the prefix, and let an absent ref mean
     # "unchanged" rather than "different".
@@ -1256,7 +1213,7 @@ def begin_task(
     }
     if effective_kind is not None:
         task["kind"] = effective_kind
-    # B-240: which message opened this task. Re-beginning the same logical
+    # Which message opened this task. Re-beginning the same logical
     # task keeps the message that opened it.
     try:
         from conversation_control_plane.admission_contract import turn_source_hash
@@ -1268,11 +1225,10 @@ def begin_task(
         task["source_message_hash"] = _src
     # Re-beginning the SAME task carries its payload forward. active_task is
     # replaced wholesale here, so a begin with payload=None used to erase what
-    # the task was carrying. conv_a800255e: the drafting -> workflow_builder
-    # handoff passed draft_handoff on the first begin, then workflow_build was
-    # begun fourteen more times with no payload; by the time the builder read
-    # the task the draft was gone and it answered "I couldn't find a workflow
-    # in your message" with the draft still on screen. A begin with no payload
+    # the task was carrying. A handoff that passes the draft on the first begin,
+    # followed by later begins with no payload, leaves the successor reading a
+    # task whose draft is gone, and it answers "I couldn't find anything to work
+    # on in your message" with the draft still on screen. A begin with no payload
     # means "start or continue this task", never "forget what it holds".
     _same_task = (
         payload is None
@@ -1288,18 +1244,16 @@ def begin_task(
     # one begins a beat later, active_task is already empty — _prev_payload is
     # None, and the seed the user typed is stranded on the suspended twin.
     #
-    # conv_69c6e375: a workflow_build holding the tailoring paste was suspended
-    # (reason=drafting_open) at 18:05:27.98; a second workflow_build began at
-    # 18:05:28.88 from authoring_snapshot_ledger_payload, which projects
-    # phase/gates and carries no intake_seed. The live task truthfully held
-    # nothing, so every following turn asked for a paste the ledger already
-    # had — through "just use that", "just use what i gave you", and "i want
-    # you to go ahead and just write a workflow draft from this".
+    # A task holding the user's pasted material was suspended, and a second task
+    # of the same kind began a second later from a snapshot that projects
+    # phase and gates but no intake_seed. The live task truthfully held nothing,
+    # so every following turn asked for a paste the ledger already had — through
+    # "just use that" and "use what I gave you".
     #
-    # Only intake_seed is inherited, and only between drafting kinds: pins and
+    # Only intake_seed is inherited, and only between seed-bearing kinds: pins and
     # gates SHOULD reset on a new task, but words the user already typed must
     # never have to be typed again.
-    if effective_kind in _SEED_BEARING_KINDS and not (
+    if effective_kind in _seed_bearing_kinds() and not (
         isinstance(_effective_payload, dict) and _effective_payload.get("intake_seed")
     ):
         _inherited = _stranded_intake_seed(db, tenant_id, conversation_id)
@@ -1315,7 +1269,7 @@ def begin_task(
             sanitize_control_payload,
         )
 
-        # B5: strip IR/graph; kind=drafting may keep bounded draft.steps + seed.
+        # Strip large artifacts; the draft kind may keep its bounded steps and seed.
         task["payload"] = sanitize_control_payload(
             _effective_payload,
             kind=effective_kind if isinstance(effective_kind, str) else None,
@@ -1334,7 +1288,7 @@ def begin_task(
         expected_version=expected_version,
     )
     # All sole-continue kinds: demote foreign product pins on owner begin
-    # (class seal — foreign_pin_leftover_under_new_owner / conv_196e8e8e).
+    # (a foreign pin left over under a new owner).
     try:
         from conversation_control_plane.owner_begin_pin_demotion_contract import (
             apply_owner_begin_pin_demotion,
@@ -1365,10 +1319,8 @@ def begin_task(
     # otherwise just stops existing: no completion, no supersede, nothing to
     # read afterwards except a begin that never ended.
     #
-    # conv_899cbab7 (staging), one turn, twice:
-    #   seq 26 task_began outcome_value_setup / collecting
-    #   seq 27 task_began workflow_build      / operational_data   (same ms)
-    # Eight begins in that conversation, zero completions. Two owners
+    # Two begins of different kinds in the same millisecond, repeated across a
+    # conversation with no completion between them. Two owners
     # ping-ponging one turn looks identical to healthy progress from the event
     # stream, which is why it ran unnoticed until a user hit the loop.
     #
@@ -1415,16 +1367,16 @@ def begin_task(
     )
     return task
 
-# P4a support: write a shadow plan into the control state (visible in admin
-# panel and for P4b+ execution). The orchestrator agent (later) will own
-# the cognition; the ledger just stores the durable plan object.
+# Write a shadow plan into the control state (visible to the host's admin
+# views and to later execution). The host's orchestrator owns the cognition;
+# the ledger just stores the durable plan object.
 def record_shadow_plan(
     db: Session,
     tenant_id: str,
     conversation_id: str,
     plan: dict[str, Any],
 ) -> None:
-    """Store a P4a shadow plan in the conversation's control state."""
+    """Store a shadow plan in the conversation's control state."""
     _set_jsonb_key(
         db,
         conversation_id=conversation_id,
@@ -1447,7 +1399,7 @@ def record_plan(
     conversation_id: str,
     plan: dict[str, Any],
 ) -> None:
-    """Store/activate the durable orchestrator plan (P4b+).
+    """Store/activate the durable orchestrator plan.
 
     Writes the canonical 'plan' key (see ControlState.plan). This is the
     active plan the orchestrator agent and plan-aware resume will consult.
@@ -1479,13 +1431,13 @@ def update_plan_task_status(
     output_ref: Optional[str] = None,
     error: Optional[str] = None,
 ) -> None:
-    """P4c: update a single task inside the active 'plan' JSONB (single writer).
+    """Update a single task inside the active 'plan' JSONB (single writer).
 
     Status values: "pending" | "executing" | "done" | "failed" | "abandoned".
     Emits plan_task_completed or plan_repair_required as appropriate.
     Non-mutating read-modify via jsonb ops or full plan rewrite under lock for small object.
     """
-    # For simplicity in P4c start: read current plan, patch the matching task, write back.
+    # For simplicity: read the current plan, patch the matching task, write back.
     # (In production would use targeted jsonb_set on the tasks array element.)
     current = get_control_state(db, tenant_id, conversation_id)
     plan = current.get("plan") or {}
@@ -1512,9 +1464,6 @@ def update_plan_task_status(
         )
 
 
-_WORKFLOW_AUTHORING_AGENTS = frozenset({"workflow_builder", "workflow_editor"})
-
-
 def _conv_id_from_pending_ref(ref: str | None) -> str:
     return (ref or "").rsplit(":", 1)[-1].strip()
 
@@ -1522,7 +1471,12 @@ def _conv_id_from_pending_ref(ref: str | None) -> str:
 def _prune_redundant_suspended_for_active_authoring(
     control: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Drop paused duplicates/noise while workflow_builder/editor actively owns this thread."""
+    """Drop paused duplicates while an agent that owns a kind actively owns this thread.
+
+    A paused entry from an agent owning the same kind, on the same pending conversation, is a
+    duplicate of the active work.
+    """
+    from conversation_control_plane.agent_spec import agents_owning_kind, kind_owned_by
     active = control.get("active_task")
     suspended = [
         t for t in (control.get("suspended_tasks") or []) if isinstance(t, dict)
@@ -1530,8 +1484,10 @@ def _prune_redundant_suspended_for_active_authoring(
     if not isinstance(active, dict):
         return suspended
     agent = str(active.get("agent") or "").strip()
-    if agent not in _WORKFLOW_AUTHORING_AGENTS:
+    owned = kind_owned_by(agent)
+    if not owned:
         return suspended
+    same_work = agents_owning_kind(owned)
     active_conv = _conv_id_from_pending_ref(active.get("pending_ref"))
     if not active_conv:
         return suspended
@@ -1543,10 +1499,11 @@ def _prune_redundant_suspended_for_active_authoring(
         reason = str(entry.get("suspend_reason") or "")
         if (
             conv == active_conv
-            and entry_agent in _WORKFLOW_AUTHORING_AGENTS
+            and entry_agent in same_work
         ):
             continue
-        if reason == "drafting_detour" and entry.get("kind") == "drafting":
+        _draft_kind = _draft_stream_kind()
+        if _draft_kind and reason == f"{_draft_kind}_detour" and entry.get("kind") == _draft_kind:
             continue
         kept.append(entry)
     return kept
@@ -1561,7 +1518,7 @@ def expire_stale_suspended_tasks(
 ) -> int:
     """Expire suspended tasks past ``control_suspended_task_ttl_hours``.
 
-    B-240: an expiry is a disposition, so each one is journaled
+    An expiry is a disposition, so each one is journaled
     (``task_expired``, one event per revision). Before this the TTL drop
     emitted telemetry only, and only on that conversation's next turn — so
     121 of 128 local suspended entries sat past the horizon in conversations
@@ -1574,12 +1531,7 @@ def expire_stale_suspended_tasks(
     ttl = _suspended_task_ttl_minutes(db)
     expired = 0
     while True:
-        db.execute(
-            text(
-                "SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE"
-            ),
-            {"cid": conversation_id, "tid": tenant_id},
-        )
+        lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
         suspended = list(get_control_state(db, tenant_id, conversation_id).get("suspended_tasks") or [])
         stale = next(
             (
@@ -1619,14 +1571,14 @@ def expire_stale_suspended_tasks(
 
 
 def prune_stale_ledger_state(db: Session, tenant_id: str, conversation_id: str) -> None:
-    """TTL sweeps and stale pruning per the epic (pending_switch 10m, suspended 24h, CONSULTING weak TTL).
+    """TTL sweeps and stale pruning (pending_switch 10m, suspended 24h, CONSULTING weak TTL).
 
     Emits task_resume_stale for old suspended tasks.
     Called before routing decisions to prevent old suspended tasks hijacking follow-ups.
     """
     control = get_control_state(db, tenant_id, conversation_id)
 
-    # Active authoring hygiene — prune duplicate/noise suspended cards (conv_30cc0299).
+    # Active authoring hygiene — prune duplicate/noise suspended cards.
     suspended = control.get("suspended_tasks") or []
     deduped = _prune_redundant_suspended_for_active_authoring(control)
     if len(deduped) != len(suspended):
@@ -1645,18 +1597,16 @@ def prune_stale_ledger_state(db: Session, tenant_id: str, conversation_id: str) 
         _clear_context_keys(db, conversation_id=conversation_id, tenant_id=tenant_id, keys=("pending_switch",))
         _emit(db, tenant_id=tenant_id, conversation_id=conversation_id, event="task_resume_stale", details={"reason": "pending_switch_ttl"})
 
-    # suspended tasks past the horizon expire — journaled (B-240).
+    # suspended tasks past the horizon expire — journaled.
     now = dt.datetime.now(dt.timezone.utc)
     expire_stale_suspended_tasks(db, tenant_id, conversation_id, now=now)
 
-    # #1e S1 — AN ACTIVE TASK PAST THE SAME HORIZON EXPIRES.
+    # AN ACTIVE TASK PAST THE SAME HORIZON EXPIRES.
     #
     # This function is named for the sweep and swept everything EXCEPT the one
-    # thing that pins a conversation. Measured 2026-09-16: 317 live
-    # `active_task` rows, **278 of them older than the declared 24h TTL**, and
-    # in the journal 1,408 of the open tasks are more than a week old. Nothing
-    # ever ended them, so every one competes with the next turn for ownership
-    # — the mechanism behind B-10's "about 5h ago" Resume card.
+    # thing that pins a conversation. An open task that nothing ever ends
+    # competes with every later turn for ownership, long after its declared TTL,
+    # and resurfaces as a stale Resume prompt.
     #
     # THREE THINGS ARE DELIBERATELY NOT INVENTED HERE:
     #
@@ -1706,7 +1656,7 @@ def update_phase(
 ) -> dict[str, Any]:
     """Update the phase/awaiting of the current active task (no change to agent).
 
-    ``pending_ref`` is carried through when supplied (epic §9.1 — a CONTINUE may
+    ``pending_ref`` is carried through when supplied (a CONTINUE may
     change which agent-owned artifact the task points at); when None the existing
     ``pending_ref`` is preserved. ``payload`` (a ledger-tracked task's carried
     state, e.g. a draft being refined) is likewise updated when supplied and
@@ -1714,12 +1664,7 @@ def update_phase(
     by a caller that is upgrading a generic active task into a typed sub-flow.
     ``expected_version`` fences the projection write (None = no fence)."""
     # Lock for concurrency safety (invariant 7) on active_task.
-    db.execute(
-        text(
-            "SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE"
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     assert_expected_version(db, tenant_id, conversation_id, expected_version)
     current = get_control_state(db, tenant_id, conversation_id)
     task = current.get("active_task") or {}
@@ -1765,7 +1710,7 @@ def update_phase(
         )
     # Fence already applied at lock time; nested write unfenced in same transaction.
     _set_jsonb_key(db, conversation_id=conversation_id, tenant_id=tenant_id, key="active_task", value=task)
-    # T2: keep the summary column aligned on continuation turns too.
+    # Keep the summary column aligned on continuation turns too.
     _sync_agent_type_column(
         db, conversation_id=conversation_id, tenant_id=tenant_id, agent=agent,
     )
@@ -1782,18 +1727,13 @@ def suspend_active(
 ) -> None:
     """Move whatever is in active_task into the suspended_tasks list.
 
-    B-240: displacement is a lifecycle disposition, so it is JOURNALED
+    Displacement is a lifecycle disposition, so it is JOURNALED
     (``task_suspended``) with the condition under which the task may resume.
-    conv_b4bc0ea1's advisor task was suspended by a telemetry line alone —
-    the journal said it began and never said it stopped.
+    Suspending by a telemetry line alone leaves a journal that says the task
+    began and never says it stopped.
     """
     # Lock for concurrency safety (invariant 7) on the list-valued suspended_tasks key.
-    db.execute(
-        text(
-            "SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE"
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     current = get_control_state(db, tenant_id, conversation_id)
     active = current.get("active_task")
     if not active:
@@ -1803,15 +1743,14 @@ def suspend_active(
     # Dedupe before appending. "new task while active" fires on EVERY re-trigger, and this
     # used to append a near-identical entry each time — letting the ledger accumulate 9-15
     # duplicates of the SAME paused work. That clutter cascaded: orientation echoed
-    # "Workflow Builder, Workflow Builder, Workflow Builder", and the decider's "what to do
+    # the same agent's name three times over, and the decider's "what to do
     # next" went generic (it could not pick cleanly among many near-duplicate suspended
     # tasks). Drop any existing entry for the same paused work:
     #   * same pending_ref, or
     #   * same agent with no ref, or
-    #   * same kind when kind is set (sole-continue streams — e.g. engagement_pack_plan
-    #     suspended once with pending_ref=engagement_pack:plan and again with ref=None
-    #     after a cyber detour → dual "Initiative plan in progress + paused" laundry
-    #     on where-are-we; conv_74fdf662).
+    #   * same kind when kind is set (a sole-continue stream suspended once with a
+    #     pending_ref and again with none after a detour showed as both "in progress"
+    #     and "paused" when the user asked where they were).
     # so suspended_tasks holds at most one entry per distinct paused task / kind.
     _ref = active.get("pending_ref")
     _agent = active.get("agent")
@@ -1839,10 +1778,10 @@ def suspend_active(
     rev_before = get_control_revision(db, tenant_id, conversation_id)
     _set_jsonb_key(db, conversation_id=conversation_id, tenant_id=tenant_id, key="suspended_tasks", value=suspended)
     _clear_context_keys(db, conversation_id=conversation_id, tenant_id=tenant_id, keys=("active_task",))
-    # T2: with no active task the front door owns the conversation. A
+    # With no active task the front door owns the conversation. A
     # suspend-then-begin transition overwrites this in the same transaction.
     _sync_agent_type_column(
-        db, conversation_id=conversation_id, tenant_id=tenant_id, agent="bot0",
+        db, conversation_id=conversation_id, tenant_id=tenant_id, agent=_front_door_agent(),
     )
     # Fail-closed journal (same TX as projection) — do not swallow.
     append_control_event(
@@ -1885,12 +1824,7 @@ def resume_task(
     fallback when ``task_id`` is absent.
     """
     # Lock for concurrency safety (invariant 7) on suspended_tasks / active_task.
-    db.execute(
-        text(
-            "SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE"
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     current = get_control_state(db, tenant_id, conversation_id)
     suspended = [t for t in (current.get("suspended_tasks") or []) if isinstance(t, dict)]
     target = None
@@ -1910,11 +1844,11 @@ def resume_task(
     if not target:
         return None
 
-    resume_agent = str(target.get("agent") or want_agent or "bot0")
+    resume_agent = str(target.get("agent") or want_agent or _front_door_agent())
     _set_jsonb_key(db, conversation_id=conversation_id, tenant_id=tenant_id, key="active_task", value=target)
     if remaining != suspended:
         _set_jsonb_key(db, conversation_id=conversation_id, tenant_id=tenant_id, key="suspended_tasks", value=remaining)
-    # T2: the resumed task's agent owns the conversation again.
+    # The resumed task's agent owns the conversation again.
     _sync_agent_type_column(
         db, conversation_id=conversation_id, tenant_id=tenant_id, agent=resume_agent,
     )
@@ -1944,13 +1878,8 @@ def drop_suspended_task(
     point (sibling of ``resume_task``: same suspended_tasks rewrite, but the target is DISCARDED, not
     promoted to active). Matches by ``pending_ref`` (preferred — unique per session) or, failing that,
     the first entry by ``agent``. Returns the dropped task, or None when no suspended entry matches.
-    The caller deletes the matching pending-workflow record (DB + memory)."""
-    db.execute(
-        text(
-            "SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE"
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    The caller deletes the agent's matching pending record."""
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     current = get_control_state(db, tenant_id, conversation_id)
     suspended = [t for t in (current.get("suspended_tasks") or []) if isinstance(t, dict)]
     target = None
@@ -1987,68 +1916,51 @@ def drop_suspended_task(
     return target
 
 
-#: **I6 / B-15 — the reason vocabulary was open in practice.**
-#:
-#: ``complete_task``'s docstring declares five reasons (complete · abandon ·
-#: failed · expired · superseded) and the map read
-#: ``.get(reason, "task_completed")``. An unguarded default over a closed
-#: vocabulary, so ANY unknown string silently became a COMPLETION — a real
-#: choice, which is exactly what I6 forbids terminal fallthrough from
-#: returning.
-#:
-#: Measured in the journal 2026-09-16, three undeclared reasons had been
-#: writing completions all along:
-#:
-#: ===========================  =====  ==========================
-#: reason                       count  kind
-#: ===========================  =====  ==========================
-#: ``simulation_run_complete``     13  pattern_midflight · recommendation_setup
-#: ``gather_ready_launch``          9  pattern_midflight · recommendation_setup
-#: ``goal_seek_solve_started``      1  recommendation_setup
-#: ===========================  =====  ==========================
-#:
-#: The last one is the argument in one line: a reason whose own name says
-#: something **started** was journaled as the task **completing**. Nothing
-#: downstream could tell that apart from a real completion.
-#:
-#: These are DECLARED here rather than renamed at their call sites, because
-#: they are legitimate product outcomes that do end their task — the point of
-#: I6 is that a vocabulary is stated once and referenced, not that callers may
-#: not have their own words. What is no longer allowed is an UNDECLARED one
-#: passing silently.
-COMPLETION_REASON_EVENTS: dict[str, str] = {
+#: **The completion reason vocabulary is closed.** ``complete_task`` takes a reason, and the
+#: reason decides the journal event. An unguarded default (``.get(reason, "task_completed")``)
+#: once turned any unknown string into a completion, and a reason whose name said something
+#: *started* was journaled as the task *completing*. So every reason is declared: the kernel's
+#: own below, and the host's product outcomes in the ``ledger.completion_reasons`` table. An
+#: undeclared reason still completes the task (stranding the conversation would be worse) but is
+#: logged loudly.
+_KERNEL_COMPLETION_REASONS: dict[str, str] = {
     "complete": "task_completed",
     "abandon": "task_abandoned",
     "failed": "task_failed",
     "expired": "task_expired",
     "superseded": "task_superseded",
-    # Declared product aliases. Each ends its task; each already appears in
-    # the journal, so naming them here changes no behaviour and stops them
-    # being indistinguishable from a typo.
-    "simulation_run_complete": "task_completed",
-    "gather_ready_launch": "task_completed",
-    "cost_profile_saved": "task_completed",
-    #: QUESTIONED, not endorsed. Journaled once, by
-    #: ``goal_seek`` on ``recommendation_setup``. Setup finishing as the solve
-    #: begins is plausible — but the NAME says started, and a reason that
-    #: reads as a beginning while writing an ending is the exact confusion
-    #: this table exists to remove. Left declared so the ratchet stays at
-    #: zero; worth renaming at its call site to what it means.
-    "goal_seek_solve_started": "task_completed",
-    #: The obligation is discharged in authoritative state. A genuine
-    #: COMPLETION, not an abandonment: the thing the task existed to obtain
-    #: exists. See `task_completion_predicates.py`.
-    #:
-    #: WHY THE OBLIGATION ENDED and HOW WE FOUND OUT are separate facts. An
-    #: earlier draft folded them into one reason, `satisfied_out_of_band`,
-    #: which goes blunt the moment there is a second discovery path — so the
-    #: reason stays `satisfied` and the trigger is recorded beside it.
+    #: The obligation is discharged in authoritative state: a completion, not an abandonment.
+    #: Why the obligation ended and how it was found out are separate facts, so the reason stays
+    #: ``satisfied`` and the trigger is recorded beside it (``task_completion_predicates``).
     "satisfied": "task_completed",
 }
 
+_HOST_COMPLETION_REASONS = _tables.declare("ledger.completion_reasons", _tables.MAP,
+    "Product completion reason -> the journal event it records (task_completed, task_abandoned, task_failed, ...), beside the kernel's own.",
+)
+
+
+class _CompletionReasons(Mapping):
+    """The kernel's completion reasons and the host's, read live."""
+
+    def _rows(self) -> dict[str, str]:
+        return {**dict(_HOST_COMPLETION_REASONS), **_KERNEL_COMPLETION_REASONS}
+
+    def __getitem__(self, reason: str) -> str:
+        return self._rows()[reason]
+
+    def __iter__(self):
+        return iter(self._rows())
+
+    def __len__(self) -> int:
+        return len(self._rows())
+
+
+COMPLETION_REASON_EVENTS: Mapping[str, str] = _CompletionReasons()
+
 #: HOW the completion was discovered. Orthogonal to WHY it completed.
 #:
-#: Walid, 2026-09-17: "Did the objective get satisfied? Yes. Why didn't the
+#: "Did the objective get satisfied? Yes. Why didn't the
 #: owning flow close it itself? Because reconciliation discovered it later."
 #: Two different operational questions, and one field cannot answer both.
 #:
@@ -2092,11 +2004,11 @@ def _completion_event_type(
         return known
     logger.warning(
         "complete_task undeclared reason=%s kind=%s conv=%s — journaled as "
-        "task_completed; declare it in COMPLETION_REASON_EVENTS",
+        "task_completed; declare it in the ledger.completion_reasons table",
         reason, kind, conversation_id,
     )
     try:
-        from api.services.event_logger import log_platform_event_bg
+        log_platform_event_bg = _HOST.events.log_platform_event_bg
 
         log_platform_event_bg(
             "ledger_undeclared_completion_reason",
@@ -2150,16 +2062,7 @@ def complete_task(
 
     # Use a single FOR UPDATE transaction for the multi-key clear (invariant 7 for concurrency;
     # single-writer is invariant 8).
-    db.execute(
-        text(
-            """
-            SELECT 1 FROM conversations
-             WHERE conversation_id = :cid AND tenant_id = :tid
-             FOR UPDATE
-            """
-        ),
-        {"cid": conversation_id, "tid": tenant_id},
-    )
+    lock_conversation_row(db, {"cid": conversation_id, "tid": tenant_id})
     assert_expected_version(db, tenant_id, conversation_id, expected_version)
 
     # Idempotency: prior complete/abandon with same command_id → no-op.
@@ -2173,11 +2076,26 @@ def complete_task(
     active = state.get("active_task") if isinstance(state.get("active_task"), dict) else {}
     resolved_task_id = task_id or (active or {}).get("task_id")
     kind = (active or {}).get("kind")
+    # ONE LOGICAL COMPLETION PER TASK (three
+    # task_completed for one save). Several sinks complete the same save — a
+    # worker, a result finaliser, the post-commit release — each with a
+    # fresh command id, so the command-id check above never matched. A
+    # completion closes an OPEN task: with nothing open and no task named
+    # there is nothing to complete, and a task that already ended does not
+    # end again. The projection clear below still runs (it is idempotent).
+    from conversation_control_plane.ledger_journal import task_has_terminal_event
+
+    _nothing_to_end = (not active and not task_id) or bool(
+        resolved_task_id
+        and task_has_terminal_event(
+            db, tenant_id=tenant_id, conversation_id=conversation_id,
+            task_id=str(resolved_task_id),
+        )
+    )
     # Resolved HERE, not where the old inline map sat: that map was a pure
     # lookup, this one reports the kind alongside an undeclared reason, so it
     # has to run after `kind` is read. Placing it at the old site referenced
-    # `kind` before assignment (UnboundLocalError, caught by
-    # test_ledger_kind_owner_complete).
+    # `kind` before assignment (an UnboundLocalError).
     event_type = _completion_event_type(
         reason,
         conversation_id=conversation_id,
@@ -2185,13 +2103,12 @@ def complete_task(
     )
     rev_before = int(state.get("control_revision") or 0)
 
-    # KindSpec owns who may complete. recommendation_setup owner=bot0 was
-    # completed by workflow_builder (stolen Rec 2.0 / restart loop) because
-    # this write never consulted the registry.
+    # KindSpec owns who may complete. A front-door-owned task was completed by
+    # another agent (a restart loop) because this write never consulted the registry.
     try:
         try:
             from conversation_control_plane.kind_spec import get_kind_spec
-        except ImportError:  # public extract
+        except ImportError:
             from conversation_control_plane.kind_spec import get_kind_spec
 
         spec = get_kind_spec(kind if isinstance(kind, str) else None)
@@ -2202,7 +2119,7 @@ def complete_task(
             and owner
             and caller
             and caller != owner
-            and caller != "bot0"
+            and caller != _front_door_agent()
         ):
             logger.warning(
                 "complete_task refused: kind=%s owner=%s caller=%s reason=%s conv=%s",
@@ -2214,7 +2131,7 @@ def complete_task(
             # ledger_agent_type_conflict rows it belongs with — filterable in
             # admin → monitoring, and joinable to the conversation.
             try:
-                from api.services.event_logger import log_platform_event_bg
+                log_platform_event_bg = _HOST.events.log_platform_event_bg
 
                 log_platform_event_bg(
                     "ledger_agent_type_conflict",
@@ -2239,8 +2156,11 @@ def complete_task(
 
     # Clear the control keys we own.
     keys_to_clear = ["active_task", "pending_switch"]
-    # Also clear transitional legacy signals so nothing can resurrect them.
-    keys_to_clear.extend(["advisor_active", "pipeline_step", "create_flow_state"])
+    # Also clear the host's own control keys (``ledger.host_control_keys``) so nothing can
+    # resurrect them.
+    from conversation_control_plane.ledger_keys import HOST_CONTROL_KEYS
+
+    keys_to_clear.extend(sorted(HOST_CONTROL_KEYS))
 
     # Fence already applied; nested clear unfenced in same transaction.
     _clear_context_keys(
@@ -2250,10 +2170,17 @@ def complete_task(
         keys=tuple(keys_to_clear),
     )
 
-    # T2: the canonical release point returns ownership to the front door.
+    # The canonical release point returns ownership to the front door.
     _sync_agent_type_column(
-        db, conversation_id=conversation_id, tenant_id=tenant_id, agent="bot0",
+        db, conversation_id=conversation_id, tenant_id=tenant_id, agent=_front_door_agent(),
     )
+
+    if _nothing_to_end:
+        logger.info(
+            "complete_task: no open task to end (task=%s reason=%s conv=%s) — no journal event",
+            resolved_task_id, reason, conversation_id,
+        )
+        return
 
     # Fail-closed journal — same TX as projection clear.
     rev = get_control_revision(db, tenant_id, conversation_id)
@@ -2356,7 +2283,7 @@ def apply_transition(
     expected_version: Optional[int] = None,
 ) -> None:
     """The single mapping from an agent's declared lifecycle transition to ledger
-    writes (epic §9.1). Agents are executors that DECLARE a ``TaskTransition``;
+    writes. Agents are executors that DECLARE a ``TaskTransition``;
     the control plane (here) is the sole writer that effects it.
 
         BEGIN    → begin_task          CONTINUE → update_phase
@@ -2452,7 +2379,7 @@ def apply_transition_request(
 
 
 # -----------------------------------------------------------------------------
-# Turn claim — per-conversation turn serialization (T1, turn-integrity epic)
+# Turn claim — per-conversation turn serialization
 # -----------------------------------------------------------------------------
 #
 # Why: decide_turn's read-decide-write span runs on an UNLOCKED snapshot
@@ -2476,7 +2403,7 @@ def apply_transition_request(
 #   caller (409 / retryable job error). Queuing would re-run the duplicate
 #   heavy turn — the disconnect-retry cost-amplification this closes.
 # - Fail open on infrastructure errors: the claim is an integrity guard,
-#   not a security gate; a DB blip degrades to pre-T1 behavior (unclaimed)
+#   not a security gate; a DB blip degrades to unclaimed turns
 #   with a warning rather than blocking chat.
 
 _TURN_CLAIM_KEY = "_turn_claim"
@@ -2602,7 +2529,7 @@ _TURN_CLAIM_ORPHAN_STEAL_SECONDS = int(_staleness.default("turn_claim_orphan_ste
 def _turn_claim_session_factory():
     # Lazy import: app.orm.base pulls settings; keep ledger importable in
     # lightweight test contexts that never touch the claim helpers.
-    from app.orm.base import get_sync_session_factory
+    get_sync_session_factory = _HOST.storage.session_factory
     return get_sync_session_factory()
 
 
@@ -2840,7 +2767,7 @@ def claim_turn(
             try:
                 session.rollback()
             except Exception:
-                pass
+                logger.debug("claim_turn: best-effort step skipped", exc_info=True)
         if fail_open_on_error:
             logging.getLogger(__name__).warning(
                 "claim_turn fail_open_on_error=True → unavailable: conversation=%s",
@@ -2862,7 +2789,7 @@ def claim_turn(
             try:
                 session.close()
             except Exception:
-                pass
+                logger.debug("claim_turn: best-effort step skipped", exc_info=True)
 
 
 def mark_turn_completed(
@@ -2872,13 +2799,13 @@ def mark_turn_completed(
     conversation_id: str,
     turn_id: str,
 ) -> None:
-    """T8 (turn-integrity epic): record the last COMPLETED turn on the
+    """Record the last COMPLETED turn on the
     conversation, written on the REQUEST session immediately before the
     turn's final commit — so the marker is durable exactly when the turn's
     writes are. A ledger row whose ``updated_at`` (or control mutations)
     postdate ``_last_completed_turn.completed_at`` ran AHEAD of a completed
     turn (crash/disconnect before the client saw the reply) — the detection
-    affordance A3 needs, and the timestamp source for the session-staleness
+    affordance a resumed turn needs, and the timestamp source for the session-staleness
     re-orientation gate. No ``_control_revision`` bump: turn bookkeeping, not
     a control mutation. Best-effort: failures log and never break the turn."""
     if not conversation_id or not tenant_id or not turn_id:
@@ -2915,7 +2842,7 @@ def commit_conversation_session_boundary(db: Session) -> None:
     SSE/sync heartbeat renewals call ``renew_turn_claim`` on a separate
     short-lived connection. An uncommitted transaction that has touched
     ``conversations`` row-locks the row and blocks that renewal forever
-    (conv_7a953788 worker, conv_66a6cced SSE). Call after decide_turn and
+    . Call after decide_turn and
     other ledger write bursts that precede slow work — same contract as the
     async-handoff commit in ``_persist_async_handoff_context``.
     """
@@ -2929,7 +2856,7 @@ def commit_conversation_session_boundary(db: Session) -> None:
         try:
             db.rollback()
         except Exception:
-            pass
+            logger.debug("commit_conversation_session_boundary: best-effort step skipped", exc_info=True)
         raise
 
 
@@ -2947,12 +2874,10 @@ def renew_turn_claim(
     the orphan-steal signal (stale when the holder stops heartbeating).
 
     When ``db`` is supplied, the UPDATE runs on that request/worker session
-    instead of opening a separate connection. The workflow_builder_turn
-    handler must pass its lease-time session when the handler holds an open
+    instead of opening a separate connection. A worker turn handler must pass its lease-time session when the handler holds an open
     transaction on ``conversations``. SSE/sync /chat instead commit session
     boundaries (``commit_conversation_session_boundary``) so this path can
-    safely use a separate connection (observed conv_7a953788, 2026-07-04;
-    conv_66a6cced, 2026-07-06).
+    safely use a separate connection.
 
     Returns True when the claim was renewed. False when there is no
     matching claim (already released / taken over) — callers ignore.
@@ -3011,7 +2936,7 @@ def renew_turn_claim(
         try:
             session.rollback()
         except Exception:
-            pass
+            logger.debug("renew_turn_claim: best-effort step skipped", exc_info=True)
         return False
     finally:
         session.close()
@@ -3059,7 +2984,7 @@ def release_turn(
         try:
             session.rollback()
         except Exception:
-            pass
+            logger.debug("release_turn: best-effort step skipped", exc_info=True)
     finally:
         session.close()
 
@@ -3086,3 +3011,11 @@ def _emit(
         account_id=account_id,
         details={"conversation_id": conversation_id, **details},
     )
+
+
+def lock_conversation_row(db, params):
+    """Lock one conversation row for this turn's write. The one copy of this statement (it was
+    written out in several places). Returns the Result; callers read it as before."""
+    from sqlalchemy import text as _text
+
+    return db.execute(_text('SELECT 1 FROM conversations WHERE conversation_id = :cid AND tenant_id = :tid FOR UPDATE'), params)

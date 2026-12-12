@@ -1,157 +1,290 @@
-"""B6 — portable KindSpec registry for sole-continue / ledger-tracked kinds.
+"""Kinds of work: the declaration a host registers for each kind its ledger tracks.
 
-A kind is not a free string: it declares phases, gates, projection requirements,
-pending_ref type, and terminal transitions. Used for documentation, validation
-ratchets, and future scaffold generators.
+A kind is not a free string. A host declares each kind of work it runs (its phases, the
+phases where an entity is still being resolved, the phases where continuing owns the turn,
+the ``continue`` meanings its step reads, what follows its completion) as a
+:class:`KindSpec`, and registers them at start-up::
+
+    from conversation_control_plane import kind_spec
+
+    kind_spec.register_kinds([KindSpec(kind="intake", owner_agent="assistant",
+                                       phases=frozenset({"collecting", "complete"}), ...)])
+
+The kernel ships no kinds. Every table the kernel reads by kind (``KIND_REGISTRY``,
+``SOLE_CONTINUE_KINDS``, the phase tables, the continue-meaning tables, what follows a
+completion) is a live view over what the host registered, so a module that imported one of
+them before registration still sees the registered kinds.
+
+Registration is validated and idempotent: the same spec again is a no-op; a different spec
+for a kind already registered is refused. ``host.check()`` fails when no kind is registered.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Optional
 
-from conversation_control_plane.multi_turn_stream_contract import (
-    CONTINUE_PHASES_BY_KIND,
-    COST_OUT_KIND,
-    CYBER_RISK_KIND,
-    DRAFTING_KIND,
-    ENTITY_RESOLVE_PHASES_BY_KIND,
-    OUTCOME_VALUE_KIND,
-    PROJECT_WORKSPACE_KIND,
-    REALIZATION_KIND,
-    RISK_CATALOG_LEARNING_KIND,
-    SCORECARD_INTERROGATE_KIND,
-    SOLE_CONTINUE_KINDS,
-)
-
-# Portable constants (avoid monorepo-only task_pin_contract import for extract).
-AGENT_COST_PRICING_KIND = "agent_cost_pricing"
-WORKFLOW_BUILD_KIND = "workflow_build"
+from conversation_control_plane import tables as _tables
 
 
 @dataclass(frozen=True)
-class GateSpec:
-    """Portable gate definition (armed / satisfied / finite accept family)."""
+class WhatFollows:
+    """What follows one kind's completion: the next-step edges it may arm, or a stated end."""
 
-    gate_id: str
-    armed_flags: tuple[str, ...] = ()
-    satisfied_key: Optional[str] = None
-    finite_accept: tuple[str, ...] = ("yes", "go ahead", "proceed", "continue", "do it", "looks good")
-    next_phase: Optional[str] = None
-    reopen_from: Optional[str] = None
-    reopen_to: Optional[str] = None
+    #: Edge ids the host's next-step table knows; completing the kind should arm one of them.
+    edges: tuple[str, ...] = ()
+    #: Why nothing follows, in words — required when ``edges`` is empty.
+    end: str = ""
 
 
 @dataclass(frozen=True)
 class KindSpec:
-    """Full kind registration object (B6)."""
+    """The full declaration of one kind of work."""
 
+    #: The kind's name as the ledger stores it in ``active_task.kind``.
     kind: str
-    version: int
+    #: The agent whose task this kind is; the ledger records it on the task.
     owner_agent: str
+    #: Every phase a task of this kind may be in.
     phases: frozenset[str]
+    #: Phases where an entity named by the user is still being resolved.
     entity_resolve_phases: frozenset[str] = field(default_factory=frozenset)
+    #: Phases in which a ``continue`` belongs to this kind's step.
     continue_phases: frozenset[str] = field(default_factory=frozenset)
-    gates: tuple[GateSpec, ...] = ()
-    required_projection: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    pending_ref_type: str = "none"
-    terminal_phases: frozenset[str] = field(default_factory=frozenset)
-    exclusive_owner: Optional[str] = None
-    #: SDK A21 — the ``continue`` meanings this kind's leaf reads (in addition
-    #: to HOST_CONTINUE_MEANINGS, which the host handles for every open kind).
+    #: The ``continue`` meanings this kind's step reads, beyond HOST_CONTINUE_MEANINGS.
     continue_meanings: frozenset[str] = field(default_factory=frozenset)
-    #: SDK A21 — ``module:function`` that reads the raw text itself. A kind
-    #: with an interpreter receives every continue meaning.
+    #: ``module:function`` that reads the raw text itself; such a kind receives every meaning.
     continue_interpreter: str = ""
-
-
-def _base_required(phase: str) -> frozenset[str]:
-    return frozenset({"task_id", "phase", "kind", "pending_ref"}) | (
-        frozenset({"gate_id"}) if phase else frozenset()
-    )
+    #: False while the host has not yet traced which meanings the step reads: the boundary
+    #: does not limit the kind until it is audited.
+    continue_audited: bool = True
+    #: ``module:function`` returning the open card's blocks (taking the ledger context), so a
+    #: question the step cannot answer leaves the person on that card.
+    open_card: str = ""
+    #: True when the kind owns follow-up turns until a detour, a new task or completion.
+    sole_continue: bool = True
+    #: What follows its completion; None when the host has not declared it.
+    what_follows: Optional[WhatFollows] = None
+    #: True when the front door hosts the kind and the turn's relative intent, as perceived,
+    #: decides it: abandon completes it, a confident detour leaves it open, a new task falls
+    #: through to Switch/Stay, anything else continues it.
+    perceived_continuation: bool = False
+    #: Decision acts that open this kind: continue it when it is open, otherwise supersede the
+    #: open task and begin it at ``open_phase``.
+    opened_by_acts: frozenset[str] = field(default_factory=frozenset)
+    #: Continue meanings that open this kind the same way (each also one it reads).
+    opened_by_meanings: frozenset[str] = field(default_factory=frozenset)
+    #: The phase it is opened at; required when anything opens it.
+    open_phase: str = ""
+    #: A draft kind names the kind its work is committed to and the agent that opens it there
+    #: (several agents may own the successor). A host has at most one such draft stream.
+    commits_to: str = ""
+    committed_by: str = ""
+    #: The prefix of the kind's pending reference: ``<prefix>:<conversation id>``.
+    pending_ref_prefix: str = ""
+    #: Live route intents that name this kind's work.
+    route_intents: frozenset[str] = field(default_factory=frozenset)
+    #: A decided draft act that names another owner leaves this kind outright (no Switch/Stay).
+    left_by_draft_act: bool = False
+    #: Surface reads the host delivers while this kind is open: neither an answer to its
+    #: open question nor a competing start.
+    yields_to_reads: frozenset[str] = field(default_factory=frozenset)
 
 
 # ---------------------------------------------------------------------------
-# SDK A21 — a continue meaning needs a reader.
-# The decision hands the open kind a ``continue`` with a meaning. A kind
-# declares which meanings its leaf reads (or names the interpreter that reads
-# the raw text itself); the boundary passes those and ASKS about any other,
-# so no leaf silently absorbs a meaning it never reads. Add a meaning to a row
-# only in the change that adds its reader (ratchet: test_kind_continue_meanings).
+# A continue meaning needs a reader.
+# The decision hands the open kind a ``continue`` with a meaning. A kind declares which
+# meanings its step reads (or names the interpreter that reads the raw text itself); the
+# boundary passes those and asks about any other, so no step silently absorbs a meaning it
+# never reads.
 # ---------------------------------------------------------------------------
 
-#: Meanings the host handles for every open kind, whatever the leaf.
+#: Meanings the host handles for every open kind, whatever the step.
 HOST_CONTINUE_MEANINGS: frozenset[str] = frozenset({
-    # The schema default, and what every leaf does when nothing narrower
-    # applies; a leaf that re-reads the text treats it as its own input.
+    # The default, and what every step does when nothing narrower applies.
     "advance",
-    # Fail-soft: the leaf re-reads the text itself (no host reader exists).
+    # Fail-soft: the step re-reads the text itself.
     "unclear",
-    # Answered by the host's pending-switch handler when a switch is armed.
+    # Answered by the pending-switch handler when a switch is armed.
     "accept_switch",
     "decline_switch",
 })
 
-#: Meanings each kind's own leaf reads, beyond HOST_CONTINUE_MEANINGS.
-KIND_CONTINUE_MEANINGS: dict[str, frozenset[str]] = {
-    # Verified 2026-10-10 (B-260/B-261 trace). Readers:
-    # - confirm: agent_cost_profile_save.is_cost_profile_save_confirm →
-    #   finite_confirm_grammar.confirm_at_open_gate (the save gate);
-    # - decline: the save gate persists only on agreement, so a decline
-    #   leaves the estimate unsaved — not persisting IS the answer;
-    # - amend_estimate / reestimate_pin / reprice_catalog / show_profile:
-    #   bot0 _COST_CONTINUE_MEANINGS + cost_out_turn (amend merge);
-    # - question: cost_question_contract (B-260).
-    COST_OUT_KIND: frozenset({
-        "confirm", "decline",
-        "amend_estimate", "reestimate_pin", "reprice_catalog", "show_profile",
-        "question",
-    }),
-}
 
-#: Kinds whose leaf reads the raw text itself (``module:function``). Both
-#: entries compute a parallel continue meaning (their own labels and an
-#: ends-with-"?" rule) — a second decider beside the router, recorded as
-#: B-262 debt. They are declared here as what they ARE, not endorsed: the
-#: retirement is to declare the meanings they need and read the decision.
-KIND_CONTINUE_INTERPRETERS: dict[str, str] = {
-    "recommendation_setup": (
-        "conversation_control_plane.recommendation_setup_continue_meaning_contract"
-        ":resolve_rec20_continue_meaning"
-    ),
-    "pattern_midflight": (
-        "conversation_control_plane.pattern_midflight_contract"
-        ":map_pattern_midflight_continue_meaning"
-    ),
-}
-
-#: Kinds whose leaf has not been traced yet. The boundary does not limit them
-#: (today's behaviour) until a verified row moves them out. SHRINK-ONLY:
-#: B-261 owns the audit; a kind leaves this set with a row or an interpreter.
-KIND_CONTINUE_UNAUDITED: frozenset[str] = frozenset({
-    AGENT_COST_PRICING_KIND,
-    "concept_thread",
-    CYBER_RISK_KIND,
-    DRAFTING_KIND,
-    "engagement_pack_plan",
-    "input_state_setup",
-    OUTCOME_VALUE_KIND,
-    PROJECT_WORKSPACE_KIND,
-    REALIZATION_KIND,
-    RISK_CATALOG_LEARNING_KIND,
-    SCORECARD_INTERROGATE_KIND,
-    WORKFLOW_BUILD_KIND,
-})
+class KindRegistrationError(ValueError):
+    """A kind registration is invalid or contradicts one already made."""
 
 
-#: SDK A21 + A17 (10-11 audit): a kind whose continue meanings the boundary
-#: ENFORCES must also say how its open card is shown again — when the
-#: boundary asks about a meaning the step does not read, the person stays on
-#: that card instead of losing it to a bare line. Every key of
-#: KIND_CONTINUE_MEANINGS needs a row here ("module:function", taking the
-#: ledger context, returning ContentBlocks).
-KIND_OPEN_CARD: dict[str, str] = {
-    "cost_out": "conversation_control_plane.cost_question_contract:open_card_blocks",
-}
+#: The registered kinds. The kernel ships none; the host registers its own.
+KIND_REGISTRY: dict[str, KindSpec] = {}
+
+
+def register_kinds(specs: Iterable[KindSpec]) -> None:
+    """Register the host's kinds. Idempotent per spec; a different spec for a kind is refused."""
+    staged: dict[str, KindSpec] = {}
+    for spec in specs:
+        if not isinstance(spec, KindSpec):
+            raise KindRegistrationError(f"not a KindSpec: {spec!r}")
+        name = str(spec.kind or "").strip()
+        if not name or name != spec.kind:
+            raise KindRegistrationError(f"a kind needs a plain, non-empty name: {spec.kind!r}")
+        prior = KIND_REGISTRY.get(name) or staged.get(name)
+        if prior is not None and prior != spec:
+            raise KindRegistrationError(f"kind {name!r} is already registered with a different spec")
+        if spec.what_follows is not None and not spec.what_follows.edges and not spec.what_follows.end:
+            raise KindRegistrationError(f"kind {name!r}: what_follows names no edge and states no end")
+        if spec.opened_by_acts or spec.opened_by_meanings:
+            if spec.open_phase not in spec.phases:
+                raise KindRegistrationError(
+                    f"kind {name!r}: opened by an act or meaning, so open_phase must be one of its phases")
+            for other in [*KIND_REGISTRY.values(), *staged.values()]:
+                if other.kind == name:
+                    continue
+                shared = (spec.opened_by_acts & other.opened_by_acts) | (
+                    spec.opened_by_meanings & other.opened_by_meanings)
+                if shared:
+                    raise KindRegistrationError(
+                        f"kind {name!r}: {sorted(shared)} already open kind {other.kind!r}")
+        if spec.commits_to:
+            if not spec.committed_by:
+                raise KindRegistrationError(
+                    f"kind {name!r}: commits to {spec.commits_to!r} but names no agent to commit it")
+            for other in [*KIND_REGISTRY.values(), *staged.values()]:
+                if other.kind != name and other.commits_to:
+                    raise KindRegistrationError(
+                        f"kind {name!r}: {other.kind!r} is already the draft stream; a host has one")
+        staged[name] = spec
+    KIND_REGISTRY.update(staged)
+
+
+def draft_stream() -> tuple[str, str, str]:
+    """(draft kind, successor kind, committing agent); empty strings when the host declares none."""
+    for spec in KIND_REGISTRY.values():
+        if spec.commits_to:
+            return spec.kind, spec.commits_to, spec.committed_by
+    return "", "", ""
+
+
+DRAFT_PAYLOAD_KEYS = _tables.declare("draft.payload_keys", _tables.MAP,
+    "Role -> the draft payload key the host stores it under: 'topic' (what the draft is about) and "
+    "'seed_kind' (how the draft was seeded). A role with no key is not written.",
+)
+
+
+def draft_payload_key(role: str) -> str:
+    """The draft payload key the host stores ``role`` under; "" when it declares none."""
+    return str(DRAFT_PAYLOAD_KEYS.get(role) or "")
+
+
+def pending_ref_for(kind: str, conversation_id: str | None) -> str | None:
+    """The pending reference a task of ``kind`` carries in this conversation, if it declares one."""
+    spec = KIND_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if spec is None or not spec.pending_ref_prefix or not conversation_id:
+        return None
+    return f"{spec.pending_ref_prefix}:{conversation_id}"
+
+
+def kind_yields_to_read(kind: str | None, read: str | None) -> bool:
+    """True when the open ``kind`` lets the host deliver the surface read ``read``."""
+    spec = KIND_REGISTRY.get(kind) if isinstance(kind, str) else None
+    return bool(spec is not None and read and read in spec.yields_to_reads)
+
+
+def kind_opened_by(act: str | None, meaning: str | None = None) -> Optional[KindSpec]:
+    """The registered kind a decision act (or a continue meaning) opens, if any."""
+    for spec in KIND_REGISTRY.values():
+        if (act and act in spec.opened_by_acts) or (meaning and meaning in spec.opened_by_meanings):
+            return spec
+    return None
+
+
+def registered_kinds() -> frozenset[str]:
+    return frozenset(KIND_REGISTRY)
+
+
+def check_kinds() -> None:
+    """Fail when no kind is registered (called by ``host.check()``)."""
+    if not KIND_REGISTRY:
+        raise KindRegistrationError(
+            "no kinds registered; call conversation_control_plane.kind_spec.register_kinds(...) at start-up")
+    draft, successor, _ = draft_stream()
+    if draft and successor not in KIND_REGISTRY:
+        raise KindRegistrationError(f"draft kind {draft!r} commits to {successor!r}, which is not registered")
+
+
+def _reset_for_tests() -> None:
+    KIND_REGISTRY.clear()
+
+
+class _KindSet(Set):
+    """A live set of registered kinds whose spec satisfies ``keep``."""
+
+    def __init__(self, keep: Callable[[KindSpec], bool]) -> None:
+        self._keep = keep
+
+    def _now(self) -> frozenset[str]:
+        return frozenset(k for k, s in KIND_REGISTRY.items() if self._keep(s))
+
+    def __contains__(self, kind: object) -> bool:
+        s = KIND_REGISTRY.get(kind) if isinstance(kind, str) else None
+        return s is not None and self._keep(s)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(sorted(self._now()))
+
+    def __len__(self) -> int:
+        return len(self._now())
+
+    @classmethod
+    def _from_iterable(cls, it: Iterable[str]) -> frozenset[str]:
+        return frozenset(it)
+
+    def __hash__(self) -> int:
+        return hash(self._now())
+
+    def __repr__(self) -> str:
+        return f"frozenset({sorted(self._now())!r})"
+
+
+class _KindTable(Mapping):
+    """A live mapping kind -> one field of its spec, for the kinds where the field is set."""
+
+    def __init__(self, read: Callable[[KindSpec], Any]) -> None:
+        self._read = read
+
+    def __getitem__(self, kind: str) -> Any:
+        s = KIND_REGISTRY.get(kind) if isinstance(kind, str) else None
+        v = self._read(s) if s is not None else None
+        if not v:
+            raise KeyError(kind)
+        return v
+
+    def __iter__(self) -> Iterator[str]:
+        return iter([k for k, s in KIND_REGISTRY.items() if self._read(s)])
+
+    def __len__(self) -> int:
+        return sum(1 for s in KIND_REGISTRY.values() if self._read(s))
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
+
+
+#: Kinds that own follow-up turns until a detour, a new task or completion.
+SOLE_CONTINUE_KINDS: Set = _KindSet(lambda s: s.sole_continue)
+#: Phases where entity resolve or pick is still allowed, by kind.
+ENTITY_RESOLVE_PHASES_BY_KIND: Mapping[str, frozenset[str]] = _KindTable(lambda s: s.entity_resolve_phases)
+#: Phases where continuing owns the turn (no entity re-resolve), by kind.
+CONTINUE_PHASES_BY_KIND: Mapping[str, frozenset[str]] = _KindTable(lambda s: s.continue_phases)
+#: The meanings each kind's step reads, beyond HOST_CONTINUE_MEANINGS.
+KIND_CONTINUE_MEANINGS: Mapping[str, frozenset[str]] = _KindTable(lambda s: s.continue_meanings)
+#: Kinds whose step reads the raw text itself (``module:function``).
+KIND_CONTINUE_INTERPRETERS: Mapping[str, str] = _KindTable(lambda s: s.continue_interpreter)
+#: Kinds whose step has not been traced yet; the boundary does not limit them.
+KIND_CONTINUE_UNAUDITED: Set = _KindSet(lambda s: not s.continue_audited)
+#: How each enforced kind's open card is shown again (``module:function``).
+KIND_OPEN_CARD: Mapping[str, str] = _KindTable(lambda s: s.open_card)
+#: What follows each kind's completion.
+KIND_WHAT_FOLLOWS: Mapping[str, WhatFollows] = _KindTable(lambda s: s.what_follows)
 
 
 def open_card_blocks(kind: str | None, context: Any) -> list[dict[str, Any]]:
@@ -172,9 +305,9 @@ def open_card_blocks(kind: str | None, context: Any) -> list[dict[str, Any]]:
 def accepted_continue_meanings(kind: str | None) -> frozenset[str] | None:
     """The continue meanings an open ``kind`` may receive, or None for no limit.
 
-    None when the kind is unknown (nothing to enforce) or names an
-    interpreter (it reads every meaning itself). Otherwise the host meanings
-    plus the kind's declared ones; the boundary asks about anything else.
+    None when the kind declares no meanings (nothing to enforce) or names an interpreter (it
+    reads every meaning itself). Otherwise the host meanings plus the kind's declared ones; the
+    boundary asks about anything else.
     """
     key = str(kind or "").strip()
     if not key or key not in KIND_CONTINUE_MEANINGS and key not in KIND_CONTINUE_INTERPRETERS:
@@ -182,245 +315,6 @@ def accepted_continue_meanings(kind: str | None) -> frozenset[str] | None:
     if KIND_CONTINUE_INTERPRETERS.get(key):
         return None
     return HOST_CONTINUE_MEANINGS | KIND_CONTINUE_MEANINGS.get(key, frozenset())
-
-
-def _spec(
-    kind: str,
-    *,
-    owner: str,
-    phases: frozenset[str],
-    pending_ref_type: str,
-    terminal: frozenset[str],
-    gates: tuple[GateSpec, ...] = (),
-    version: int = 1,
-    exclusive: Optional[str] = None,
-) -> KindSpec:
-    er = ENTITY_RESOLVE_PHASES_BY_KIND.get(kind, frozenset())
-    cont = CONTINUE_PHASES_BY_KIND.get(kind, frozenset())
-    req = {p: frozenset({"task_id", "phase", "kind"}) for p in phases}
-    for p in cont:
-        req[p] = frozenset({"task_id", "phase", "kind", "pending_ref"})
-    return KindSpec(
-        kind=kind,
-        version=version,
-        owner_agent=owner,
-        phases=phases,
-        entity_resolve_phases=er,
-        continue_phases=cont,
-        gates=gates,
-        required_projection=req,
-        pending_ref_type=pending_ref_type,
-        terminal_phases=terminal,
-        exclusive_owner=exclusive or kind,
-        continue_meanings=KIND_CONTINUE_MEANINGS.get(kind, frozenset()),
-        continue_interpreter=KIND_CONTINUE_INTERPRETERS.get(kind, ""),
-    )
-
-
-# Authoring multi-gate (workflow_build) — portable gate ids align with authoring_gate_contract.
-_WB_GATES = (
-    GateSpec(
-        gate_id="structure",
-        armed_flags=("_awaiting_ir_confirmation",),
-        satisfied_key="_ir_confirmed",
-        next_phase="role_proposal",
-    ),
-    GateSpec(
-        gate_id="staffed",
-        armed_flags=("_awaiting_role_proposal_review",),
-        satisfied_key="_staffed_ir_satisfied",
-        next_phase="domain_picker",
-        reopen_from="domain_picker",
-        reopen_to="role_proposal",
-    ),
-    GateSpec(
-        gate_id="agents",
-        armed_flags=("_awaiting_agents_review",),
-        satisfied_key="_agents_reviewed",
-        next_phase="briefs",
-    ),
-    GateSpec(
-        gate_id="domain",
-        armed_flags=("_awaiting_domain_choice", "_awaiting_domain"),
-        satisfied_key="_resolved_domain_id",
-        next_phase="operational_data",
-    ),
-    GateSpec(
-        gate_id="kpi",
-        armed_flags=("_awaiting_operational_data",),
-        satisfied_key="_operational_data_confirmed",
-        next_phase="commit_plan",
-    ),
-    GateSpec(
-        gate_id="commit",
-        armed_flags=("_awaiting_commit_confirmation",),
-        satisfied_key="_commit_confirmed",
-        next_phase="complete",
-    ),
-)
-
-KIND_REGISTRY: dict[str, KindSpec] = {
-    COST_OUT_KIND: _spec(
-        COST_OUT_KIND,
-        owner="bot0",
-        phases=frozenset({
-            "open", "entity_pick", "anchored", "sizing", "estimated",
-            "save_confirm", "terminal",
-        }),
-        pending_ref_type="cost_seed",
-        terminal=frozenset({"terminal"}),
-    ),
-    AGENT_COST_PRICING_KIND: _spec(
-        AGENT_COST_PRICING_KIND,
-        owner="bot0",
-        # Shares cost_out exclusive owner (same chat cost surface; sole-continue sticky).
-        exclusive="cost_out",
-        phases=frozenset({
-            "open", "eliciting", "preview", "saved", "published", "complete", "terminal",
-        }),
-        pending_ref_type="agent_cost_ir",
-        terminal=frozenset({"complete", "terminal", "published"}),
-    ),
-    CYBER_RISK_KIND: _spec(
-        CYBER_RISK_KIND,
-        owner="bot0",
-        phases=frozenset({
-            "anchor", "discover", "project", "verify", "score", "complete", "cancelled",
-        }),
-        pending_ref_type="cyber_panel_session",
-        terminal=frozenset({"complete", "cancelled"}),
-    ),
-    REALIZATION_KIND: _spec(
-        REALIZATION_KIND,
-        owner="bot0",
-        phases=frozenset({"readiness", "spec", "targets", "package", "complete", "active"}),
-        pending_ref_type="realization_plan",
-        terminal=frozenset({"complete", "package"}),
-    ),
-    OUTCOME_VALUE_KIND: _spec(
-        OUTCOME_VALUE_KIND,
-        owner="bot0",
-        phases=frozenset({"collecting", "confirming", "complete", "active"}),
-        pending_ref_type="outcome_value_workflow",
-        terminal=frozenset({"complete"}),
-    ),
-    DRAFTING_KIND: _spec(
-        DRAFTING_KIND,
-        owner="bot0",
-        phases=frozenset({
-            "awaiting_domain", "awaiting_details", "drafting", "refining",
-            "ready_to_build", "active",
-        }),
-        pending_ref_type="drafting_pending",
-        terminal=frozenset({"ready_to_build"}),
-    ),
-    PROJECT_WORKSPACE_KIND: _spec(
-        PROJECT_WORKSPACE_KIND,
-        owner="transformation_advisor",
-        phases=frozenset({
-            "open", "ready", "roles", "staffing", "scenario", "sim",
-            "active", "complete", "consulting",
-        }),
-        pending_ref_type="project_workspace",
-        terminal=frozenset({"complete"}),
-    ),
-    SCORECARD_INTERROGATE_KIND: _spec(
-        SCORECARD_INTERROGATE_KIND,
-        owner="bot0",
-        phases=frozenset({"active", "detail", "complete"}),
-        pending_ref_type="scorecard_run",
-        terminal=frozenset({"complete"}),
-    ),
-    RISK_CATALOG_LEARNING_KIND: _spec(
-        RISK_CATALOG_LEARNING_KIND,
-        owner="bot0",
-        phases=frozenset({"browsing", "detail", "complete"}),
-        pending_ref_type="risk_catalog",
-        terminal=frozenset({"complete"}),
-    ),
-    WORKFLOW_BUILD_KIND: _spec(
-        WORKFLOW_BUILD_KIND,
-        owner="workflow_builder",
-        phases=frozenset({
-            "active", "ready", "in_progress", "extracting", "gathering", "reviewing",
-            "building", "editing", "ir_review", "role_proposal", "briefs",
-            "domain_picker", "operational_data", "commit_plan",
-            # Failure terminal. Without one, the ONLY terminal was the success
-            # phase (``commit_plan``), so a build that failed mid-``extracting``
-            # stayed ACTIVE forever — and ``workflow_build`` is in
-            # SOLE_CONTINUE_KINDS_SUPPRESS_SURFACE_READ, so the orphaned task
-            # silently suppressed every later saved-workflow read in that
-            # conversation. Observed: an extraction failed, and three hours
-            # later "display the graph" was still being refused, for a build
-            # the user had long abandoned.
-            #
-            # Conjecture failure mode: ``unterminated_task_on_failure``.
-            "build_failed",
-        }),
-        pending_ref_type="pending_workflow",
-        terminal=frozenset({"commit_plan", "build_failed"}),
-        gates=_WB_GATES,
-    ),
-    "pattern_midflight": _spec(
-        "pattern_midflight",
-        owner="bot0",
-        exclusive="pattern_midflight",
-        phases=frozenset({
-            "choose", "gap", "confirm_run", "running", "results", "abandoned",
-        }),
-        pending_ref_type="pattern_midflight_plan",
-        terminal=frozenset({"results", "abandoned"}),
-    ),
-    "recommendation_setup": _spec(
-        "recommendation_setup",
-        owner="bot0",
-        exclusive="recommendation_setup",
-        phases=frozenset({
-            "path", "project", "costs", "scorecard", "target",
-            "placements", "graph", "participants", "boundary",
-            "ready", "abandoned",
-        }),
-        pending_ref_type="recommendation_route",
-        # `ready` is the costing + green Run card — not a terminal.
-        # Kind ends via finish_active_task after Run, or phase abandoned.
-        terminal=frozenset({"abandoned"}),
-    ),
-    "engagement_pack_plan": _spec(
-        "engagement_pack_plan",
-        owner="bot0",
-        exclusive="engagement_pack",
-        phases=frozenset({"plan", "advancing", "complete"}),
-        pending_ref_type="engagement_pack_plan",
-        terminal=frozenset({"complete"}),
-    ),
-    # Input State Manager — host leaf under bot0 (not AGENT_REGISTRY agent).
-    "input_state_setup": _spec(
-        "input_state_setup",
-        owner="bot0",
-        exclusive="input_state_setup",
-        phases=frozenset({
-            "pick_state",
-            "show",
-            "propose_act",
-            "confirm_write",
-            "written",
-            "ready_to_run",
-            "handoff",
-            "abandoned",
-        }),
-        pending_ref_type="input_state_act_package",
-        terminal=frozenset({"handoff", "abandoned"}),
-    ),
-    # Stacked glossary / product-knowledge Q&A (concept packaging home).
-    "concept_thread": _spec(
-        "concept_thread",
-        owner="bot0",
-        exclusive="default",
-        phases=frozenset({"open", "followup", "complete"}),
-        pending_ref_type="none",
-        terminal=frozenset({"complete"}),
-    ),
-}
 
 
 def get_kind_spec(kind: str | None) -> KindSpec | None:
@@ -437,25 +331,35 @@ def require_kind_spec(kind: str) -> KindSpec:
 
 
 def sole_continue_kinds_registered() -> frozenset[str]:
-    """Every SOLE_CONTINUE_KINDS member must have a KindSpec (ratchet)."""
     return frozenset(SOLE_CONTINUE_KINDS)
 
 
 def missing_kind_specs() -> frozenset[str]:
-    return sole_continue_kinds_registered() - frozenset(KIND_REGISTRY.keys())
+    """Sole-continue kinds with no spec: empty by construction, since the set is derived."""
+    return sole_continue_kinds_registered() - frozenset(KIND_REGISTRY)
 
 
 __all__ = [
-    "GateSpec",
+    "CONTINUE_PHASES_BY_KIND",
+    "ENTITY_RESOLVE_PHASES_BY_KIND",
     "HOST_CONTINUE_MEANINGS",
     "KIND_CONTINUE_INTERPRETERS",
     "KIND_CONTINUE_MEANINGS",
     "KIND_CONTINUE_UNAUDITED",
+    "KIND_OPEN_CARD",
     "KIND_REGISTRY",
-    "accepted_continue_meanings",
+    "KIND_WHAT_FOLLOWS",
+    "KindRegistrationError",
     "KindSpec",
+    "SOLE_CONTINUE_KINDS",
+    "WhatFollows",
+    "accepted_continue_meanings",
+    "check_kinds",
     "get_kind_spec",
     "missing_kind_specs",
+    "open_card_blocks",
+    "register_kinds",
+    "registered_kinds",
     "require_kind_spec",
     "sole_continue_kinds_registered",
 ]

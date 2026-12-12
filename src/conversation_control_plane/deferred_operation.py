@@ -14,7 +14,7 @@ turn. It does **not** own:
 * product card UX
 
 ``execution_ref`` is opaque — same shape as ``pending_ref``. Hosts map
-it to a job id, workflow id, run id, or any other runtime handle.
+it to a job id, run id, or any other runtime handle.
 
 Lifecycle (``TaskTransition``) is a sibling, not a substitute:
 ``BEGIN`` / ``CONTINUE`` / ``COMPLETE`` answer *who owns the task*.
