@@ -9,6 +9,7 @@ Not the ledger of record for routing (that is the L1 projection).
 """
 from __future__ import annotations
 
+from conversation_control_plane.host import HOST as _HOST
 import json
 import logging
 from typing import Any, Optional
@@ -69,7 +70,7 @@ def claim_export_batch(
     """
     lim = max(1, min(int(limit), 500))
     # Optional tenant scope binds NULL when absent (no scope); the statement
-    # never changes shape (B-201 SS-10).
+    # never changes shape.
     params: dict[str, Any] = {"lim": lim, "tid": tenant_id or None}
     rows = db.execute(
         text(
@@ -129,8 +130,8 @@ def export_batch_to_platform_events(
     Safe to call from a worker / cron. Failures leave rows pending for retry.
     """
     try:
-        from api.services.event_logger import log_platform_event
-    except ImportError:  # public extract without monorepo host
+        log_platform_event = _HOST.events.log_platform_event
+    except ImportError:  # no host events registered
         def log_platform_event(*_a, **_k):  # type: ignore[misc]
             return None
 

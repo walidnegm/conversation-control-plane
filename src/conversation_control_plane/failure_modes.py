@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-# Stable codes (pin in regression + SDK §13).
+# Stable codes.
 CODE_TURN_IN_FLIGHT = "conversation_turn_in_flight"
 CODE_HOT_POTATO_LOOP = "handoff_ping_pong_blocked"
 CODE_AGENT_RESOLUTION_MISS = "conversational_agent_unresolved"
@@ -145,7 +145,7 @@ FAILURE_TRANSIENT_ROUTING = ControlPlaneFailure(
 FAILURE_DETOUR_REPEAT = ControlPlaneFailure(
     code=CODE_DETOUR_REPEAT_BLOCKED,
     message="That detour already ran — continuing your active task instead.",
-    hint="Say **continue** or name the next step on your current workflow.",
+    hint="Say **continue** or name the next step on your current task.",
 )
 
 
@@ -154,7 +154,7 @@ def should_resume_active_task_on_failure(
     *,
     active_task: dict | None,
 ) -> bool:
-    """Transient failures keep the ledger task; only unrecoverable paths drop to bot0."""
+    """Transient failures keep the ledger task; only unrecoverable paths drop to the front door."""
     if not isinstance(active_task, dict) or not active_task.get("agent"):
         return False
     return code in {

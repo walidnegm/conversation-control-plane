@@ -46,7 +46,7 @@ def _canonical_event_bytes(
     body: dict[str, Any],
     prev_event_hash: Optional[str],
 ) -> bytes:
-    """Deterministic serialization for L3 hash-chain (no wall-clock)."""
+    """Deterministic serialization for the journal hash-chain (no wall-clock)."""
     material = {
         "tenant_id": tenant_id,
         "conversation_id": conversation_id,
@@ -168,7 +168,7 @@ def append_control_event(
 
     event_id = f"cev_{uuid.uuid4().hex[:16]}"
     body = dict(payload or {})
-    # Causal / version envelope (compact — no IR/graph blobs).
+    # Causal / version envelope (compact — no large artifacts).
     if control_revision_before is not None:
         body.setdefault("previous_version", int(control_revision_before))
     if control_revision_after is not None:
@@ -231,8 +231,7 @@ def append_control_event(
     # Every journaled event IS plane movement. Hooking the single journal writer
     # means a handler that goes through the ledger is compliant by construction,
     # and one that stamps context_updates["active_task"] directly is not --
-    # which is exactly the distinction findings C2/S9 measure. See
-    # conversation_control/plane_movement.py.
+    # which is exactly the distinction plane_movement measures.
     try:
         from conversation_control_plane.plane_movement import mark_plane_moved
 
@@ -258,7 +257,7 @@ def verify_hash_chain(
     tenant_id: str,
     conversation_id: str,
 ) -> dict[str, Any]:
-    """Verify L3 hash-chain over an ordered event list. Returns ok + breaks."""
+    """Verify the journal hash-chain over an ordered event list. Returns ok + breaks."""
     prev: Optional[str] = None
     breaks: list[str] = []
     for ev in events:
@@ -299,7 +298,7 @@ def verify_hash_chain(
 
 
 def merkle_root(event_hashes: list[str]) -> Optional[str]:
-    """Optional L3 notary material — Merkle root of event hashes (SHA-256)."""
+    """Optional notary material — Merkle root of event hashes (SHA-256)."""
     if not event_hashes:
         return None
     layer = [
@@ -342,6 +341,62 @@ def find_event_by_command_id(
             """
         ),
         {"tid": tenant_id, "cid": conversation_id, "cmd": command_id},
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+#: Event types that end a task — one per task, ever.
+TERMINAL_TASK_EVENT_TYPES: tuple[str, ...] = (
+    "task_completed", "task_abandoned", "task_failed", "task_expired", "task_superseded",
+)
+
+
+def task_has_terminal_event(
+    db: Session,
+    *,
+    tenant_id: str,
+    conversation_id: str,
+    task_id: str,
+) -> bool:
+    """True when this task already ended in the journal (one logical
+    completion per task — a retried or second sink's completion is a no-op)."""
+    if not task_id:
+        return False
+    row = db.execute(
+        text(
+            """
+            SELECT 1 FROM conversation_control_events
+             WHERE tenant_id = :tid AND conversation_id = :cid
+               AND task_id = :task AND event_type = ANY(:types)
+             LIMIT 1
+            """
+        ),
+        {"tid": tenant_id, "cid": conversation_id, "task": task_id,
+         "types": list(TERMINAL_TASK_EVENT_TYPES)},
+    ).first()
+    return row is not None
+
+
+def latest_task_event(
+    db: Session,
+    *,
+    tenant_id: str,
+    conversation_id: str,
+) -> Optional[dict[str, Any]]:
+    """The conversation's most recent task lifecycle event (began, suspended,
+    ended…), or None. A host reads it to know a save was the last thing done."""
+    row = db.execute(
+        text(
+            """
+            SELECT seq, event_type, task_id, agent, kind, payload_json, created_at
+              FROM conversation_control_events
+             WHERE tenant_id = :tid AND conversation_id = :cid
+               AND event_type LIKE 'task\\_%'
+             ORDER BY seq DESC
+             LIMIT 1
+            """
+        ),
+        {"tid": tenant_id, "cid": conversation_id},
     ).mappings().first()
     return dict(row) if row else None
 

@@ -1,8 +1,8 @@
-"""Exact reset command grammar — shared across bot0, classifier, and decide.
+"""Exact reset command grammar — shared across the host, the classifier, and decide.
 
 Only unambiguous full-message discard commands are code-owned. Context-dependent
-phrasing such as start-over / start-fresh / start afresh is LLM-owned (conv_9594c5).
-**LLM reset_request is the arbiter** for free-text paraphrase — not substring laundry.
+phrasing such as start-over / start-fresh / start afresh is LLM-owned.
+**LLM reset_request is the arbiter** for free-text paraphrase — never a substring list.
 """
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ EXACT_RESET_COMMANDS = frozenset({
     "scrap this",
 })
 
-# Retired substring synonym laundry (CAQ-8). Free-text "start over" etc. is NLP
-# via unified ``reset_request``. Empty so growth ratchets fail if refilled.
+# Retired substring synonyms. Free-text "start over" etc. is the model's
+# ``reset_request``. Kept empty on purpose.
 RESET_HINT_SUBSTRINGS: tuple[str, ...] = ()
 
 
@@ -30,6 +30,6 @@ def is_exact_reset_command(query: str) -> bool:
 def has_reset_hint(query: str) -> bool:
     """True only for exact reset tokens — paraphrase is unified ``reset_request``.
 
-    Name kept for call-site compatibility; no substring synonym laundry.
+    Name kept for call-site compatibility; no substring synonyms.
     """
     return is_exact_reset_command(query)

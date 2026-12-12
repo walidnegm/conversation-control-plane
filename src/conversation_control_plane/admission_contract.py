@@ -1,21 +1,17 @@
-"""Admission before execution — one decision, then the ledger (B-240).
+"""Admission before execution — one decision, then the ledger.
 
-conv_b4bc0ea1 (2026-10-09): a pasted work system was answered by the
-workflow builder, and the ledger ended the turn holding a SUSPENDED
-Transformation Advisor task that nobody had asked for and nothing executed.
-The journal showed why:
-
-    14:18:16  task_began  transformation_advisor  (decide default branch)
-    14:18:23  router      workflow_builder        (the turn's real owner)
-    14:18:32  advisor suspended — no journal row, no resumption condition
+A turn can be answered by one agent while the ledger ends it holding a
+SUSPENDED task for another that nobody asked for and nothing executed: the
+default branch began the proposed agent's task, the router then named the
+turn's real owner, and the proposed task was suspended with no journal row.
 
 `decide_turn`'s default branch opened a ledger task from the router's PROPOSAL
-("P2a shadow default / classification proxy"). Everything downstream of decide
+(a classification proxy). Everything downstream of decide
 may still hand the turn to another leaf, so a proposal that never executed was
-left as admitted work, and the drafting open that displaced it wrote nothing
+left as admitted work, and the draft open that displaced it wrote nothing
 to the journal.
 
-The law (AGENTS §TARGET, epic #1e "Admission before execution"):
+The law (admission before execution):
 
 1. A router output is a PROPOSAL. Decide records it here; it opens no task.
 2. Work is ADMITTED where its owner actually executes: the dispatch entry of
@@ -34,20 +30,38 @@ emitted, the agent whose dispatch entry is running, and the ledger.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Set
 import contextvars
 import logging
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-#: The heavy agents whose work is a ledger task. Same set the decide default
-#: branch admitted for before B-240; admission moved, the set did not.
-ADMITTED_AGENTS: frozenset[str] = frozenset({
-    "workflow_builder",
-    "transformation_advisor",
-    "transformation_recommender",
-    "workflow_editor",
-})
+class _AdmittedAgents(Set):
+    """The agents whose work is a ledger task: every registered agent a turn can be delegated to,
+    other than the front door. Read from the registrations at call time."""
+
+    def _now(self) -> frozenset[str]:
+        from conversation_control_plane.agent_spec import AGENTS
+
+        return frozenset(a for a, s in AGENTS.items() if s.handler and not s.front_door)
+
+    @classmethod
+    def _from_iterable(cls, it: Iterable[str]) -> frozenset[str]:
+        return frozenset(it)
+
+    def __contains__(self, agent: object) -> bool:
+        return agent in self._now()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._now())
+
+    def __len__(self) -> int:
+        return len(self._now())
+
+
+#: The agents whose work is a ledger task (live; see ``_AdmittedAgents``).
+ADMITTED_AGENTS: Set = _AdmittedAgents()
 
 #: What a proposal can end as on the turn that made it.
 DISPOSITIONS: frozenset[str] = frozenset({
