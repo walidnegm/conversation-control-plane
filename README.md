@@ -50,12 +50,102 @@ the turn's control explicit:
 | **Assurance** | Rare | Each stage of [the golden turn](docs/multi-turn-golden-turn.md) names the failure modes that check it |
 
 It does not replace your agent framework; it sits beside it, as the part that decides who
-owns the turn and what changes. The strictness has a cost, and it is worth stating: every act,
+owns the turn and what changes (see [where it sits](#where-it-sits-beside-langgraph-agent-sdks-and-temporal)). The strictness has a cost, and it is worth stating: every act,
 kind and meaning is registered before the first turn, so adding a capability means a
 registration as well as a prompt; a message that fits no registered act is asked about rather
 than guessed at; and the ledger is one more piece of state your product must keep correct.
 The kernel is built on the bet that these costs are smaller than the cost of turns that steal,
 drop or repeat work, and that they stay smaller as the product grows.
+
+## Where it sits beside LangGraph, agent SDKs and Temporal
+
+A graph framework encodes **topology**: which node runs next. This kernel encodes **product
+authority**: what work is open in the conversation, who owns it, and what may happen to it
+now. The work exists above whatever runs it:
+
+```text
+                        PERSON
+                          │
+                          ▼
+               CONVERSATION CONTROL PLANE
+       open task · kind · phase · awaiting · owner
+                          │  one decided act, typed, taken once
+           ┌──────────────┼───────────────┐
+           ▼              ▼               ▼
+       LangGraph      agent SDK      deterministic
+         graph        specialist        service
+           │              │               │
+           ▼              ▼               ▼
+        Temporal      MCP server        person
+        workflow                       approving
+```
+
+When an agent moves from a LangGraph graph to another agent SDK, the open task does not
+migrate: it keeps its kind, phase and what it awaits, and only the handler changes. That is
+worth as much as your product is heterogeneous: little if everything is one graph, a great
+deal once it isn't. The same PostgreSQL can hold a LangGraph checkpointer and this ledger;
+they answer different questions (which step of this run, against why this turn went where it
+went). [`examples/integrations`](examples/integrations) runs one agent three ways (plain
+Python, a model's tool loop, a LangGraph graph) with the host as the only ledger writer.
+
+### Beside durable execution (Temporal, Step Functions, Inngest)
+
+They solve different problems at different layers, and fit together:
+
+| | Durable execution (Temporal) | This kernel |
+|---|---|---|
+| **Primary job** | Run long-running work durably: retries, timers, versioning, exactly-once side effects | Decide what a turn means, who owns it, what may change, how work is handed off |
+| **Unit of work** | A workflow and its activities | One claimed turn: message, decision, execution or hand-off, completion |
+| **State of record** | Workflow state and history | The ledger of open conversational work |
+| **Conversation awareness** | None; you build it on top | Native: open work survives detours, and "yes" after a detour reaches the right task |
+
+**What they share.** Both hold that the layer they own must be deterministic. Temporal passes
+typed payloads between activities; this kernel turns slots into grounded ids before an act
+crosses to another agent. Temporal's history makes retries safe; "the owner takes the work
+once" is the same guarantee against doing it twice.
+
+**How they connect.** The kernel decides the act and its owner; the owner's handler starts or
+signals the workflow and returns `OperationOutcome.DEFERRED` with an opaque `execution_ref`
+(the workflow id). The task stays open while the work runs, rather than completing on
+"Starting…", and a later turn reports the result (`deferred_operation`).
+
+```mermaid
+flowchart TB
+  msg([Person's message]) --> s1
+  subgraph plane["Conversation control plane: one turn"]
+    s1["1 Message arrives (turn claimed)"] --> s2["2 Proposal"] --> s3["3 Grounding"] --> s4["4 Stream (ledger)"]
+    s4 --> s5["5 Decision: act, owner, disposition"] --> s6["6 Delivery"]
+    s6 -- "ask / refuse / confirm" --> ans["The boundary answers; nothing changes"]
+    s6 -- "execute" --> s7["7 Execution"]
+    s6 -- "owner is another agent" --> s7a["7a Typed hand-off, taken once"] --> s7
+    s7 --> s8["8 Completion: next step armed, or an end stated"]
+  end
+  s7 -. "start / signal: OperationOutcome.DEFERRED, execution_ref" .-> wf
+  subgraph durable["Durable execution (Temporal or similar)"]
+    wf["Workflow and activities: timers, retries, side effects"]
+  end
+  wf -. "result, read on a later turn; the task stays open meanwhile" .-> msg
+```
+
+**Where Temporal is better, and it should be used.** Versioning (two versions of a workflow
+running side by side), durable timers, and retries across process crashes; this kernel has
+none of them. If your problem is mostly orchestration and only incidentally conversational,
+use Temporal and put these rules inside it. This kernel exists for the gap between agent
+frameworks, which index on model autonomy, and durable execution, which ignores fuzzy intent,
+turn ownership and a person's yes or no. That gap is where conversational products break.
+
+### When to adopt it, and when not to
+
+**Adopt** when a conversation spans more than one execution world (several graphs, a second
+agent runtime, deterministic product surfaces, async jobs, human approval) and they need one
+answer to *what work is open and what may happen next*; or when you need ownership you can
+audit in SQL, or keep meeting stuck sessions, double writers and stolen turns.
+
+**Skip** it when one runtime already owns everything. If your product is one LangGraph graph,
+with every agent a node, every hand-off an edge and all state in the graph, that graph is
+probably a good control plane already, and this is an abstraction you don't yet need. The
+same holds if Temporal already owns the orchestration you care about, or you are prototyping a
+single agent. The kernel earns its keep when authority must outlive any one runtime.
 
 ## Install
 
