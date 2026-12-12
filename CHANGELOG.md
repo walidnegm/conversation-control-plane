@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/) (pre-1.0: a minor version may change the contract).
 
+## Unreleased
+
+### Added
+
+- **The golden turn** (`docs/golden-turn.md`): one correct turn traced end to end on the
+  library desk, the owner of each stage in the kernel, the rules at each seam, the refusals a
+  healthy boundary gives, what a healthy turn records, and a symptom-to-stage table. It
+  replaces the golden-turn pages removed when the SDK restarted from the working kernel, and
+  is written against the host interface instead of a single product.
+
 ## 0.2.0 — 2026-12-12
 
 ### Added

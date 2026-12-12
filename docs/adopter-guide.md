@@ -179,6 +179,8 @@ first family whose field the row has is the row's family.
 
 ## Where to go next
 
+- [The golden turn](golden-turn.md): the stages one turn passes through, who owns each, and
+  where each of your registrations appears in it.
 - [Host registration reference](host-reference.md): every call, spec field, table and host
   member, with its contract and default.
 - [`examples/e2e_host_loop.py`](../examples/e2e_host_loop.py): a full turn loop against

@@ -58,6 +58,9 @@ Your own tables may carry more columns. The SQL is PostgreSQL's (JSONB).
 - [Adopter guide](docs/adopter-guide.md): what you register (acts, continue meanings, kinds,
   agents, pick-list families, tables, host areas), why each is registered, what happens if you
   don't, and recipes that run in CI.
+- [The golden turn](docs/golden-turn.md): one correct turn traced end to end, the owner of
+  each stage, the rules at each seam, what a healthy turn records, and which stage slipped
+  for a given symptom.
 - [Host registration reference](docs/host-reference.md): every registration call, spec field,
   table and host member, with its contract and default. Generated from the code
   (`python scripts/generate_host_reference.py`); a test fails when it is stale.
