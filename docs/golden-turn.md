@@ -1,13 +1,31 @@
 # The golden turn
 
-One correct turn, traced end to end: the stages it passes through, who owns each, what each
-produces, and the rule that holds where one hands to the next. Use it to compare a turn that
-went wrong against one that went right. Most defects are one stage doing another stage's job,
-and side by side they are easy to see.
+**The reference turn for a multi-turn conversational control plane.**
+
+A product that does real work through conversation does not answer one message at a time. A
+person starts a task, gives what it needs over several turns, breaks off to ask something else,
+and comes back with "yes" or "use the second one". Each of those replies means something only
+in relation to the work that is open: which task, at which step, waiting for what. A model can
+read the words; it cannot be the record of that work, and it should not be the one to decide
+who answers, what changes, or whether a step may run.
+
+The control plane is the part that does. For every turn it claims the conversation, reads the
+ledger of open work, takes the model's proposal of what the message means, decides once what
+the turn is and who owns it, lets the owner act through the ledger, and releases the
+conversation. The model proposes; the kernel decides; the owner executes.
+
+**The golden turn** is one such turn done right, traced end to end: the stages it passes
+through, who owns each, what each produces, and the rule that holds where one stage hands to
+the next. It is the shape every turn should have, whatever the product, and the one to compare
+a turn that went wrong against. Most defects in a conversational product are one stage doing
+another stage's job: a reader deciding what the model already decided, a step absorbing a reply
+it never reads, an agent opened with nothing to do. Side by side with the golden turn, they are
+easy to see.
 
 The stages and their owners are the kernel's. A product brings only its vocabulary: the acts,
 kinds of work, agents and tables it registers ([adopter guide](adopter-guide.md)). Two products
-built on the kernel run the same turn with different words in it.
+built on the kernel run the same turn with different words in it. Each way a stage can slip is
+a named failure mode you can assure against ([below](#assuring-it-the-failure-modes-of-each-stage)).
 
 The trace below is the library desk example (`examples/library_desk`,
 `examples/e2e_host_loop.py`), run with `REFERENCE_TRACE=1`.
