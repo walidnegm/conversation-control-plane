@@ -4,7 +4,9 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/) (pre-1.0: a minor version may change the contract).
 
-## Unreleased
+## 0.2.1 — 2026-12-12
+
+Documentation only: no change to the kernel, its contract or the host interface.
 
 ### Added
 
@@ -12,7 +14,11 @@ All notable changes to this project are recorded here. The format follows
   library desk, the owner of each stage in the kernel, the rules at each seam, the refusals a
   healthy boundary gives, what a healthy turn records, and a symptom-to-stage table. It
   replaces the golden-turn pages removed when the SDK restarted from the working kernel, and
-  is written against the host interface instead of a single product.
+  is written against the host interface instead of a single product. A test
+  (`tests/test_golden_turn_is_true.py`) keeps the modules and refusals it names true.
+- **README**: where the kernel sits beside LangGraph, agent SDKs and Temporal; why
+  understanding a message is not controlling the work; a table of what the kernel enforces
+  and what it leaves to the host; mermaid diagrams of the plane and of one turn.
 
 ## 0.2.0 — 2026-12-12
 
