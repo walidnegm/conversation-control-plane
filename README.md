@@ -33,6 +33,30 @@ deciding what happens next. So it proposes meaning in a closed, typed vocabulary
 else; identity, state transitions and permission belong to code. A proposal that does not fit
 the schema becomes `unknown`. It is never repaired into an act.
 
+## How this differs from a typical agent loop
+
+Most agent loops treat a turn as a loose sequence of model calls, tool calls and state
+updates, and any component may re-read the user's words and decide again. This kernel makes
+the turn's control explicit:
+
+| | A typical agent loop | This kernel |
+|---|---|---|
+| **Who decides the act** | Often several components, each re-interpreting the message | One decider, `decide_turn_act`; every later stage reads its `ResolvedTurnDecision` |
+| **State of record** | The conversation history, or a context object each agent edits | The ledger: who owns the work, its kind and phase. One writer |
+| **Refusal and confirmation** | A tool error, a retry, or a prompt instruction | Recorded dispositions (`ask`, `refuse`, `confirm`) that change nothing |
+| **Hand-off to another agent** | Free text, which the receiving agent parses again | A typed act with grounded ids, addressed to its owner and taken once; prose travels only as provenance |
+| **Finishing a piece of work** | Implicit: the agent stops, and so does the conversation | The kind declares what follows; the turn arms a next step or says nothing follows |
+| **Concurrent turns** | Often interleaved | Refused by the turn claim |
+| **Assurance** | Rare | Each stage of [the golden turn](docs/multi-turn-golden-turn.md) names the failure modes that check it |
+
+It does not replace your agent framework; it sits beside it, as the part that decides who
+owns the turn and what changes. The strictness has a cost, and it is worth stating: every act,
+kind and meaning is registered before the first turn, so adding a capability means a
+registration as well as a prompt; a message that fits no registered act is asked about rather
+than guessed at; and the ledger is one more piece of state your product must keep correct.
+The kernel is built on the bet that these costs are smaller than the cost of turns that steal,
+drop or repeat work, and that they stay smaller as the product grows.
+
 ## Install
 
 ```bash
@@ -58,6 +82,9 @@ Your own tables may carry more columns. The SQL is PostgreSQL's (JSONB).
 - [Adopter guide](docs/adopter-guide.md): what you register (acts, continue meanings, kinds,
   agents, pick-list families, tables, host areas), why each is registered, what happens if you
   don't, and recipes that run in CI.
+- [The golden turn](docs/multi-turn-golden-turn.md): one correct turn traced end to end, the owner of
+  each stage, the rules at each seam, what a healthy turn records, and which stage slipped
+  for a given symptom.
 - [Host registration reference](docs/host-reference.md): every registration call, spec field,
   table and host member, with its contract and default. Generated from the code
   (`python scripts/generate_host_reference.py`); a test fails when it is stale.
