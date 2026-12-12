@@ -1,7 +1,7 @@
 """The golden turn must describe the kernel, not an intention.
 
 A reference that drifts from the code teaches the wrong shape confidently. Every kernel name
-docs/golden-turn.md cites is checked to exist, and every failure mode of the trace's refusals
+docs/multi-turn-golden-turn.md cites is checked to exist, and every failure mode of the trace's refusals
 is checked to be what the boundary actually answers. When a name moves, this fails and the page
 is corrected instead of quietly becoming fiction.
 """
@@ -11,7 +11,7 @@ import importlib
 import re
 from pathlib import Path
 
-DOC = Path(__file__).resolve().parents[1] / "docs" / "golden-turn.md"
+DOC = Path(__file__).resolve().parents[1] / "docs" / "multi-turn-golden-turn.md"
 
 # (module, attribute) for every kernel name the page cites.
 CITED = [
@@ -23,15 +23,15 @@ CITED = [
     ("decide", "decide_turn"), ("contract", "TurnPlan"), ("contract", "strip_control_keys"),
     ("ledger", "get_control_state"), ("ledger", "claim_turn"), ("ledger", "release_turn"),
     ("ledger", "update_phase"), ("ledger", "complete_task"), ("ledger", "apply_transition"),
-    ("kind_spec", "WhatFollows"), ("kind_spec", "register_kinds"), ("agent_spec", "register_agents"),
+    ("kind_spec", "WhatFollows"), ("terminal_completion_contract", "report_completion_without_next"), ("kind_spec", "register_kinds"), ("agent_spec", "register_agents"),
 ]
 MODULES = ("pending_question", "ordinal_stream_contract", "ledger_journal", "tables", "host")
 
 
 def test_the_page_exists_and_names_each_stage():
     body = DOC.read_text(encoding="utf-8")
-    for stage in ("Cognition", "Finite act", "Grounding", "Stream", "Authority", "Delivery",
-                  "Agent boundary", "Execution", "Completion"):
+    for stage in ("Message arrives", "Proposal", "Finite act", "Grounding", "Stream", "Decision",
+                  "Delivery", "Hand-off", "Execution", "Completion"):
         assert stage in body, stage
 
 

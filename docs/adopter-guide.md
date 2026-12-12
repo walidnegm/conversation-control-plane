@@ -179,7 +179,7 @@ first family whose field the row has is the row's family.
 
 ## Where to go next
 
-- [The golden turn](golden-turn.md): the stages one turn passes through, who owns each, and
+- [The golden turn](multi-turn-golden-turn.md): the stages one turn passes through, who owns each, and
   where each of your registrations appears in it.
 - [Host registration reference](host-reference.md): every call, spec field, table and host
   member, with its contract and default.

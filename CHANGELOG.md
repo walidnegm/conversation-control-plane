@@ -8,7 +8,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
-- **The golden turn** (`docs/golden-turn.md`): one correct turn traced end to end on the
+- **The golden turn** (`docs/multi-turn-golden-turn.md`): one correct turn traced end to end on the
   library desk, the owner of each stage in the kernel, the rules at each seam, the refusals a
   healthy boundary gives, what a healthy turn records, and a symptom-to-stage table. It
   replaces the golden-turn pages removed when the SDK restarted from the working kernel, and
