@@ -33,6 +33,32 @@ deciding what happens next. So it proposes meaning in a closed, typed vocabulary
 else; identity, state transitions and permission belong to code. A proposal that does not fit
 the schema becomes `unknown`. It is never repaired into an act.
 
+### Understanding a message is not controlling the work
+
+A model can read a message well and the product can still do the wrong thing, because what a
+message means depends on state the model does not own. Take a library desk assistant:
+
+> **Assistant:** Your loan of *Middlemarch* is due tomorrow. Shall I renew it?
+>
+> **Person:** Wait, what are your opening hours on Saturday?
+>
+> **Assistant:** 9 to 5.
+>
+> **Person:** Yes.
+
+"Yes" is perfectly understood: it agrees. What it agrees *to* is not in the message. It is in
+the conversation's control state: a renewal is open, awaiting a yes or no, and the hours
+question was a detour that did not close it. An agent loop that re-reads the history to decide
+may renew the book, re-answer the hours, or start something new. This kernel records the open
+renewal in the ledger, takes the hours question as a detour, and hands "yes" to the renewal's
+owner as its answer.
+
+**Orchestration governs execution; the control plane governs the work.** A graph or a workflow
+engine decides which step runs next. This kernel decides which piece of open work a turn
+belongs to, who owns it, and what may change. **A practical test:** if two parts of your
+product could each answer "what is this message for?", and answer it differently, you need
+one place that answers it once.
+
 ## How this differs from a typical agent loop
 
 Most agent loops treat a turn as a loose sequence of model calls, tool calls and state
@@ -44,10 +70,24 @@ the turn's control explicit:
 | **Who decides the act** | Often several components, each re-interpreting the message | One decider, `decide_turn_act`; every later stage reads its `ResolvedTurnDecision` |
 | **State of record** | The conversation history, or a context object each agent edits | The ledger: who owns the work, its kind and phase. One writer |
 | **Refusal and confirmation** | A tool error, a retry, or a prompt instruction | Recorded dispositions (`ask`, `refuse`, `confirm`) that change nothing |
-| **Hand-off to another agent** | Free text, which the receiving agent parses again | A typed act with grounded ids, addressed to its owner and taken once; prose travels only as provenance |
-| **Finishing a piece of work** | Implicit: the agent stops, and so does the conversation | The kind declares what follows; the turn arms a next step or says nothing follows |
+| **Hand-off to another agent** | Free text, which the receiving agent parses again | A typed act with grounded ids, addressed to its owner; prose travels only as provenance. The kernel traces hand-offs and refuses ping-pong and cycles |
+| **Finishing a piece of work** | Implicit: the agent stops, and so does the conversation | The kind declares what follows; the turn arms a next step or says nothing follows, and a finish that does neither is reported |
 | **Concurrent turns** | Often interleaved | Refused by the turn claim |
 | **Assurance** | Rare | Each stage of [the golden turn](docs/multi-turn-golden-turn.md) names the failure modes that check it |
+
+### What the kernel enforces, and what it leaves to your host
+
+Some of these rules are enforced by the kernel's API; others are contracts your host keeps,
+and the kernel reports when it does not. The difference matters when you assure a product:
+
+| Rule | Enforced by the kernel | Kept by your host |
+|------|------------------------|-------------------|
+| One turn at a time per conversation | The turn claim refuses a second worker | |
+| A proposal names a registered act with typed slots | Anything else becomes `unknown` and is asked about | |
+| One decision per turn | `decide_turn_act` returns one immutable `ResolvedTurnDecision` | Readers execute it and do not decide again. Handlers still receive the text; nothing in the API stops a reader from re-reading it |
+| Ledger transitions | One writer; invalid phases and awaitings are refused; the journal records each transition | Register every phase and awaiting your kinds use, or the write is refused |
+| Hand-off to another agent | `handoff_guard` traces hand-offs and refuses ping-pong, cycles and repeated detours | Carry the act as slots and ids, and take it once |
+| A finished task arms its next step | `report_completion_without_next` records a warning when it does not | Call it from your completion sink, and act on the warning |
 
 It does not replace your agent framework; it sits beside it, as the part that decides who
 owns the turn and what changes (see [where it sits](#where-it-sits-beside-langgraph-agent-sdks-and-temporal)). The strictness has a cost, and it is worth stating: every act,
@@ -63,21 +103,23 @@ A graph framework encodes **topology**: which node runs next. This kernel encode
 authority**: what work is open in the conversation, who owns it, and what may happen to it
 now. The work exists above whatever runs it:
 
-```text
-                        PERSON
-                          │
-                          ▼
-               CONVERSATION CONTROL PLANE
-       open task · kind · phase · awaiting · owner
-                          │  one decided act, typed, taken once
-           ┌──────────────┼───────────────┐
-           ▼              ▼               ▼
-       LangGraph      agent SDK      deterministic
-         graph        specialist        service
-           │              │               │
-           ▼              ▼               ▼
-        Temporal      MCP server        person
-        workflow                       approving
+```mermaid
+flowchart TB
+  msg([Person's message]) --> plane
+  subgraph plane["Conversation control plane"]
+    direction TB
+    d["One decision per turn<br/>act · owner · disposition"] --> l["Ledger<br/>open work · kind · phase · awaiting · owner"] --> h["Hand-off<br/>a typed act, traced"]
+  end
+  h --> lg["LangGraph<br/>agent graph and tools"]
+  h --> sdk["Agent SDK<br/>specialist"]
+  h --> svc["Deterministic service<br/>or plain handler"]
+  h --> wf["Temporal<br/>durable workflow"]
+  h --> hum["Person approving"]
+  lg -. "result" .-> plane
+  sdk -. "result" .-> plane
+  svc -. "result" .-> plane
+  wf -. "DEFERRED, then the result on a later turn" .-> plane
+  hum -. "answer, as a turn" .-> plane
 ```
 
 When an agent moves from a LangGraph graph to another agent SDK, the open task does not
@@ -101,8 +143,8 @@ They solve different problems at different layers, and fit together:
 
 **What they share.** Both hold that the layer they own must be deterministic. Temporal passes
 typed payloads between activities; this kernel turns slots into grounded ids before an act
-crosses to another agent. Temporal's history makes retries safe; "the owner takes the work
-once" is the same guarantee against doing it twice.
+crosses to another agent. Temporal's history makes retries safe; the host's rule that the owner takes
+handed-off work once is the same guarantee against doing it twice, kept one layer up.
 
 **How they connect.** The kernel decides the act and its owner; the owner's handler starts or
 signals the workflow and returns `OperationOutcome.DEFERRED` with an opaque `execution_ref`
@@ -117,9 +159,11 @@ flowchart TB
     s4 --> s5["5 Decision: act, owner, disposition"] --> s6["6 Delivery"]
     s6 -- "ask / refuse / confirm" --> ans["The boundary answers; nothing changes"]
     s6 -- "execute" --> s7["7 Execution"]
-    s6 -- "owner is another agent" --> s7a["7a Typed hand-off, taken once"] --> s7
+    s6 -- "owner is another agent" --> s7a["7a Hand-off: a typed act"] --> s7
     s7 --> s8["8 Completion: next step armed, or an end stated"]
   end
+  s2 -. "often produced by" .-> lg["LangGraph or a similar agent graph"]
+  s7 -. "the owner may run" .-> lg
   s7 -. "start / signal: OperationOutcome.DEFERRED, execution_ref" .-> wf
   subgraph durable["Durable execution (Temporal or similar)"]
     wf["Workflow and activities: timers, retries, side effects"]
