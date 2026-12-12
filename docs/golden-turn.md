@@ -160,6 +160,32 @@ If a turn goes wrong and none of these says so, the missing record is the first 
 The [operations playbook](operations-playbook.md) has each production failure shape with what
 to read first.
 
+## Assuring it: the failure modes of each stage
+
+Each way a stage can slip is a named failure mode in
+[Conjecture](https://github.com/Conjecture-Assurance/conjecture), the open-source assurance
+platform, in its `conversational_stateful` pack
+([failure modes](https://github.com/Conjecture-Assurance/conjecture/blob/main/src/conjecture_behaviour_runner/packs/conversational_stateful/failure-modes.yaml)).
+Adopt the pack for a product built on the kernel, bind each failure mode to the test that proves
+it holds on your product's path, and Conjecture reports which stages are proven, failing or
+unproven. The kernel reduces these failures; the assurance is what shows your product does not
+reintroduce them.
+
+| Stage | Failure modes (Conjecture ids) |
+|-------|-------------------------------|
+| 1 Cognition | `cognition_override` · `compound_act_loss` · `utterance_to_slot_leakage` · `fall_through_fabrication` |
+| 1′ Finite act | `finite_token_dual_gate` · `finite_chip_rerun` |
+| 2 Grounding | `id_slot_thin_verify` · `named_item_misresolve` · `soft_name_misresolve` · `domain_pick_misbound` · `soft_existence_claim` |
+| 3 Stream | `pin_drop` · `illegal_restart` · `ambient_pin_hijack` · `lost_activity_recall` · `resume_without_rehydrate` · `view_under_hydration` |
+| 4 Authority | `act_reinterpreted` · `owner_steal` |
+| 5 Delivery | `wrong_delivery_leaf` · `hollow_open` · `hollow_delivery_sibling` · `recap_instead_of_act` |
+| 5b Agent boundary | `continues_act_not_delivered` |
+| 6 Execution | `success_payload_rewrite` · `false_save_claim` · `hollow_advance` · `passive_non_advance` |
+| ✓ Completion | `continuum_invite_unarmed_affirm` · `open_leaf_unarmed_return` |
+
+A failure mode your product finds that fits no row here is a new one: name it, give it the test
+that fails without the fix, and propose it to Conjecture, so the next product inherits it.
+
 ## Where your product fits
 
 Every stage above is the kernel's; your product appears in it only through what it registered:
