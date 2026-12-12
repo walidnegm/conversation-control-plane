@@ -129,6 +129,9 @@ other, and none changes the ledger:
     mutation.** The kernel is not a central switch of next steps.
 12. **Refusing is a first-class answer.** Ask for the gap; never fall back to a list of
     everything.
+13. **A semantic act is not automatically an operational act.** A continue with no named
+    reader, typed slots, grounded ids and a take-once claim is hollow: opening a surface or
+    switching an agent is not the work.
 
 ## What a healthy turn records
 
